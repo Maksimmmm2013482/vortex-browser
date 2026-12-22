@@ -188,8 +188,8 @@ inline bool WriteZapretAutoPickScript(const std::wstring& dataDir,
        << L"  if (-not (Test-Path $full)) { continue }\r\n"
        << L"  Write-Res 'checking' $p -1 -1 (\"Тестируем: \" + $p)\r\n"
        << L"  Stop-Winws\r\n"
-       << L"  Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', \"\"\"$full\"\"\") -WorkingDirectory $zapDir -WindowStyle Hidden\r\n"
-       << L"  Start-Sleep -Milliseconds 2200\r\n"
+       << L"  Start-Process -FilePath $full -WorkingDirectory $zapDir -WindowStyle Minimized\r\n"
+       << L"  Start-Sleep -Milliseconds 2500\r\n"
        << L"  $yt = Test-Url 'https://www.youtube.com/generate_204'\r\n"
        << L"  $ds = Test-Url 'https://discord.com/api/v10/gateway'\r\n"
        << L"  if ($yt -ge 0 -and $ds -ge 0) {\r\n"
@@ -209,6 +209,63 @@ inline bool WriteZapretAutoPickScript(const std::wstring& dataDir,
     BOOL ok = WriteFile(h, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
     CloseHandle(h);
     return ok && written == utf8.size();
+}
+
+inline bool LaunchZapretPreset(const std::wstring& dataDir,
+                               const std::wstring& zapretDir,
+                               const std::wstring& presetName) {
+    if (zapretDir.empty() || presetName.empty()) return false;
+    std::wstring fullPath = zapretDir + L"\\" + presetName;
+    if (!FileExistsW(fullPath)) return false;
+
+    std::wstring scriptPath = dataDir + L"\\zapret_run_one.ps1";
+    std::wostringstream ps;
+    ps << L"$ErrorActionPreference = 'SilentlyContinue'\r\n"
+       << L"$zapDir = '" << zapretDir << L"'\r\n"
+       << L"$full = '" << fullPath << L"'\r\n"
+       << L"$resFile = '" << ZapretResultPath(dataDir) << L"'\r\n"
+       << L"function Write-Res([string]$st, [int]$yt, [int]$ds, [string]$msg) {\r\n"
+       << L"  $txt = \"state=$st`r`npreset=" << presetName << L"`r`nyt=$yt`r`nds=$ds`r`nmsg=$msg`r`n\"\r\n"
+       << L"  [System.IO.File]::WriteAllText($resFile, $txt, [System.Text.Encoding]::UTF8)\r\n"
+       << L"}\r\n"
+       << L"function Test-Url([string]$u) {\r\n"
+       << L"  $sw = [System.Diagnostics.Stopwatch]::StartNew()\r\n"
+       << L"  try {\r\n"
+       << L"    $code = (& curl.exe -s -o NUL -w '%{http_code}' -m 3 --connect-timeout 2 $u)\r\n"
+       << L"    $sw.Stop()\r\n"
+       << L"    if ($code -match '^(200|204|301|302|403|404)$') { return [int]$sw.ElapsedMilliseconds }\r\n"
+       << L"  } catch {}\r\n"
+       << L"  return -1\r\n"
+       << L"}\r\n"
+       << L"Get-Process -Name 'winws2','winws' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\r\n"
+       << L"Start-Sleep -Milliseconds 350\r\n"
+       << L"Start-Process -FilePath $full -WorkingDirectory $zapDir -WindowStyle Minimized\r\n"
+       << L"$ok = $false\r\n"
+       << L"for ($i = 0; $i -lt 10; $i++) {\r\n"
+       << L"  Start-Sleep -Milliseconds 500\r\n"
+       << L"  if (Get-Process -Name 'winws2','winws' -ErrorAction SilentlyContinue) { $ok = $true; break }\r\n"
+       << L"}\r\n"
+       << L"if ($ok) {\r\n"
+       << L"  Start-Sleep -Milliseconds 600\r\n"
+       << L"  $yt = Test-Url 'https://www.youtube.com/generate_204'\r\n"
+       << L"  $ds = Test-Url 'https://discord.com/api/v10/gateway'\r\n"
+       << L"  Write-Res 'ok' $yt $ds 'Запущен: " << presetName << L"'\r\n"
+       << L"} else {\r\n"
+       << L"  Write-Res 'fail' -1 -1 'winws2.exe не запустился (проверьте права администратора или антивирус)'\r\n"
+       << L"}\r\n";
+
+    std::string utf8 = "\xEF\xBB\xBF" + WideToUtf8(ps.str());
+    HANDLE h = CreateFileW(scriptPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+    CloseHandle(h);
+    if (!ok || written != utf8.size()) return false;
+
+    WriteUtf8File(ZapretResultPath(dataDir), L"state=checking\r\npreset=" + presetName + L"\r\nyt=-1\r\nds=-1\r\nmsg=Запускаем " + presetName + L"...\r\n");
+    std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + scriptPath + L"\"";
+    HINSTANCE res = ShellExecuteW(nullptr, L"runas", L"powershell.exe", args.c_str(), zapretDir.c_str(), SW_HIDE);
+    return reinterpret_cast<INT_PTR>(res) > 32;
 }
 
 inline bool LaunchZapretAutoPick(const std::wstring& dataDir,
