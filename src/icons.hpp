@@ -2,6 +2,8 @@
 #include <windows.h>
 #include <gdiplus.h>
 #include <cmath>
+#include <string>
+#include "adblock.hpp"
 
 namespace Vortex {
 
@@ -161,6 +163,101 @@ inline void DrawVectorIcon(Gdiplus::Graphics& g, int iconKind, const RECT& rc, c
         default:
             (void)half;
             break;
+    }
+}
+
+inline void DrawTabBadge(Gdiplus::Graphics& g, const RECT& tabRc, const std::wstring& url) {
+    float bw = 16.0f, bh = 16.0f, r = 4.0f;
+    float bx = static_cast<float>(tabRc.left + 7);
+    if ((tabRc.right - tabRc.left) <= 38) {
+        // Center badge neatly inside narrow square sidebar buttons
+        bx = static_cast<float>(tabRc.left) + ((tabRc.right - tabRc.left) - bw) * 0.5f;
+    }
+    float by = static_cast<float>(tabRc.top) + ((tabRc.bottom - tabRc.top) - bh) * 0.5f;
+
+    Gdiplus::GraphicsPath p;
+    p.AddArc(bx, by, r * 2, r * 2, 180, 90);
+    p.AddArc(bx + bw - r * 2, by, r * 2, r * 2, 270, 90);
+    p.AddArc(bx + bw - r * 2, by + bh - r * 2, r * 2, r * 2, 0, 90);
+    p.AddArc(bx, by + bh - r * 2, r * 2, r * 2, 90, 90);
+    p.CloseFigure();
+
+    std::wstring low = ToLowerAsciiW(url);
+    Gdiplus::Color bg(255, 63, 63, 78);
+    std::wstring txt;
+    bool playTri = false;
+
+    if (low.find(L"youtube.com") != std::wstring::npos || low.find(L"youtu.be") != std::wstring::npos) {
+        bg = Gdiplus::Color(255, 220, 38, 38);
+        playTri = true;
+    } else if (low.find(L"vkvideo.ru") != std::wstring::npos || low.find(L"vk.com") != std::wstring::npos) {
+        bg = Gdiplus::Color(255, 37, 99, 235);
+        txt = L"V";
+    } else if (low.find(L"github.com") != std::wstring::npos) {
+        bg = Gdiplus::Color(255, 45, 45, 56);
+        txt = L"G";
+    } else if (low.find(L"discord.com") != std::wstring::npos) {
+        bg = Gdiplus::Color(255, 88, 101, 242);
+        txt = L"D";
+    } else if (low.find(L"telegram.org") != std::wstring::npos || low.find(L"t.me") != std::wstring::npos) {
+        bg = Gdiplus::Color(255, 14, 165, 233);
+        txt = L"T";
+    } else if (low.find(L"translate.yandex") != std::wstring::npos) {
+        bg = Gdiplus::Color(255, 217, 119, 6);
+        txt = L"A";
+    } else if (low.find(L"yandex.") != std::wstring::npos) {
+        bg = Gdiplus::Color(255, 239, 68, 68);
+        txt = L"Я";
+    } else if (low.find(L"google.") != std::wstring::npos) {
+        bg = Gdiplus::Color(255, 59, 130, 246);
+        txt = L"G";
+    } else if (low.find(L"point-rp.ru") != std::wstring::npos) {
+        bg = Gdiplus::Color(255, 124, 58, 237);
+        txt = L"R";
+    } else if (low.rfind(L"vortex://home", 0) == 0) {
+        bg = Gdiplus::Color(255, 124, 58, 237);
+        txt = L"V";
+    } else if (low.rfind(L"vortex://settings", 0) == 0) {
+        bg = Gdiplus::Color(255, 90, 90, 112);
+        txt = L"S";
+    } else if (low.rfind(L"vortex://zapret", 0) == 0) {
+        bg = Gdiplus::Color(255, 16, 185, 129);
+        txt = L"Z";
+    } else if (low.rfind(L"vortex://bookmarks", 0) == 0) {
+        bg = Gdiplus::Color(255, 217, 119, 6);
+        txt = L"★";
+    } else if (low.rfind(L"vortex://history", 0) == 0) {
+        bg = Gdiplus::Color(255, 79, 70, 229);
+        txt = L"H";
+    } else {
+        std::wstring host = ExtractHostW(low);
+        if (host.rfind(L"www.", 0) == 0) host = host.substr(4);
+        if (!host.empty()) {
+            wchar_t c = host[0];
+            if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
+            txt.push_back(c);
+        } else {
+            txt = L"•";
+        }
+    }
+
+    Gdiplus::SolidBrush fill(bg);
+    g.FillPath(&fill, &p);
+
+    Gdiplus::SolidBrush white(Gdiplus::Color(255, 255, 255, 255));
+    if (playTri) {
+        Gdiplus::PointF tri[3] = {
+            {bx + 6.0f, by + 4.3f},
+            {bx + 6.0f, by + 11.7f},
+            {bx + 12.2f, by + 8.0f}
+        };
+        g.FillPolygon(&white, tri, 3);
+    } else if (!txt.empty()) {
+        Gdiplus::Font f(L"Segoe UI", 7.2f, Gdiplus::FontStyleBold);
+        Gdiplus::StringFormat sf;
+        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        g.DrawString(txt.c_str(), -1, &f, Gdiplus::RectF(bx, by, bw, bh), &sf, &white);
     }
 }
 
