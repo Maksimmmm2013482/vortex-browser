@@ -37,8 +37,13 @@ struct Settings {
     bool memorySaverEnabled = true;
     bool useYandexSearch = true;
     bool alwaysOnTop = false;
-    int alphaPercent = 100; // 70..100
+    bool restoreSession = true;
+    int alphaPercent = 100; // slider 0..100 (window clamped >= 15% for safety)
     int sleepAfterMinutes = 5;
+    std::wstring presetName = L"balanced"; // speed | balanced | quality | gaming
+    std::wstring accentHex = L"#8b5cf6";
+    std::wstring bgHex = L"#0f0f14";
+    std::wstring bgImagePath;
     std::wstring zapretPath;
     std::wstring zapretPreset;
 };
@@ -134,6 +139,51 @@ inline std::vector<std::wstring> SplitLinesW(const std::wstring& text) {
     return lines;
 }
 
+inline std::wstring EncodeFileAsDataUri(const std::wstring& path) {
+    if (path.empty()) return L"";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return L"";
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 8 * 1024 * 1024) {
+        CloseHandle(h);
+        return L"";
+    }
+    std::vector<unsigned char> buf(static_cast<size_t>(sz.QuadPart));
+    DWORD read = 0;
+    BOOL ok = ReadFile(h, buf.data(), static_cast<DWORD>(sz.QuadPart), &read, nullptr);
+    CloseHandle(h);
+    if (!ok || read == 0) return L"";
+    buf.resize(read);
+
+    // Detect MIME from extension
+    std::wstring ext;
+    size_t dot = path.rfind(L'.');
+    if (dot != std::wstring::npos) {
+        ext = path.substr(dot);
+        for (auto& ch : ext) if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    std::wstring mime = L"image/jpeg";
+    if (ext == L".png") mime = L"image/png";
+    else if (ext == L".webp") mime = L"image/webp";
+    else if (ext == L".gif") mime = L"image/gif";
+    else if (ext == L".bmp") mime = L"image/bmp";
+
+    static const wchar_t* kB64 = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::wstring out;
+    out.reserve(mime.size() + 20 + ((buf.size() + 2) / 3) * 4);
+    out += L"data:" + mime + L";base64,";
+    for (size_t i = 0; i < buf.size(); i += 3) {
+        unsigned int n = static_cast<unsigned int>(buf[i]) << 16;
+        if (i + 1 < buf.size()) n |= static_cast<unsigned int>(buf[i + 1]) << 8;
+        if (i + 2 < buf.size()) n |= static_cast<unsigned int>(buf[i + 2]);
+        out.push_back(kB64[(n >> 18) & 63]);
+        out.push_back(kB64[(n >> 12) & 63]);
+        out.push_back((i + 1 < buf.size()) ? kB64[(n >> 6) & 63] : L'=');
+        out.push_back((i + 2 < buf.size()) ? kB64[n & 63] : L'=');
+    }
+    return out;
+}
+
 class Storage {
 public:
     explicit Storage(std::wstring baseDir = GetDataDir()) : m_dir(std::move(baseDir)) {
@@ -154,9 +204,14 @@ public:
             else if (k == L"memorySaver") s.memorySaverEnabled = (v != L"0");
             else if (k == L"useYandex") s.useYandexSearch = (v != L"0");
             else if (k == L"alwaysOnTop") s.alwaysOnTop = (v == L"1");
+            else if (k == L"restoreSession") s.restoreSession = (v != L"0");
+            else if (k == L"preset") s.presetName = v;
+            else if (k == L"accentHex" && v.size() == 7 && v[0] == L'#') s.accentHex = v;
+            else if (k == L"bgHex" && v.size() == 7 && v[0] == L'#') s.bgHex = v;
+            else if (k == L"bgImage") s.bgImagePath = v;
             else if (k == L"alpha") {
                 int a = _wtoi(v.c_str());
-                if (a >= 70 && a <= 100) s.alphaPercent = a;
+                if (a >= 0 && a <= 100) s.alphaPercent = a;
             } else if (k == L"sleepMin") {
                 int m = _wtoi(v.c_str());
                 if (m >= 1 && m <= 60) s.sleepAfterMinutes = m;
@@ -175,6 +230,11 @@ public:
             << L"memorySaver=" << (s.memorySaverEnabled ? 1 : 0) << L"\r\n"
             << L"useYandex=" << (s.useYandexSearch ? 1 : 0) << L"\r\n"
             << L"alwaysOnTop=" << (s.alwaysOnTop ? 1 : 0) << L"\r\n"
+            << L"restoreSession=" << (s.restoreSession ? 1 : 0) << L"\r\n"
+            << L"preset=" << SanitizeField(s.presetName) << L"\r\n"
+            << L"accentHex=" << SanitizeField(s.accentHex) << L"\r\n"
+            << L"bgHex=" << SanitizeField(s.bgHex) << L"\r\n"
+            << L"bgImage=" << SanitizeField(s.bgImagePath) << L"\r\n"
             << L"alpha=" << s.alphaPercent << L"\r\n"
             << L"sleepMin=" << s.sleepAfterMinutes << L"\r\n"
             << L"zapretPath=" << SanitizeField(s.zapretPath) << L"\r\n"
