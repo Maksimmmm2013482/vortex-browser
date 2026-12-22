@@ -5,8 +5,8 @@ IDI_APP_ICON   ICON   "vortex.ico"
 IDR_WV2_LOADER RCDATA "..\\deps\\webview2\\build\\native\\x64\\WebView2Loader.dll"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,4,0,0
- PRODUCTVERSION 1,4,0,0
+ FILEVERSION 1,5,0,0
+ PRODUCTVERSION 1,5,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -19,11 +19,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Vortex"
             VALUE "FileDescription", "Vortex Browser - Fast Minimal Browser"
-            VALUE "FileVersion", "1.4.0.0"
+            VALUE "FileVersion", "1.5.0.0"
             VALUE "InternalName", "Vortex.exe"
             VALUE "OriginalFilename", "Vortex.exe"
             VALUE "ProductName", "Vortex Browser"
-            VALUE "ProductVersion", "1.4.0.0"
+            VALUE "ProductVersion", "1.5.0.0"
         END
     END
     BLOCK "VarFileInfo"
