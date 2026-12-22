@@ -27,6 +27,23 @@ struct SessionTab {
     std::wstring url;
 };
 
+struct SidebarItem {
+    std::wstring label; // 1-2 chars shown on left bar
+    std::wstring title;
+    std::wstring url;
+};
+
+inline std::vector<SidebarItem> DefaultSidebarItems() {
+    return {
+        {L"YT", L"YouTube", L"https://www.youtube.com"},
+        {L"VK", L"VK Видео", L"https://vkvideo.ru"},
+        {L"RP", L"Point RP", L"https://forum.point-rp.ru"},
+        {L"TG", L"Telegram", L"https://web.telegram.org"},
+        {L"GH", L"GitHub", L"https://github.com"},
+        {L"AЯ", L"Перевод", L"https://translate.yandex.ru"},
+    };
+}
+
 struct SessionData {
     int activeIndex = 0;
     std::vector<SessionTab> tabs;
@@ -244,9 +261,9 @@ public:
 
     std::vector<BookmarkItem> LoadBookmarks() const {
         std::vector<BookmarkItem> items;
-        std::wstring text = ReadUtf8File(m_dir + L"\\bookmarks.tsv");
-        if (text.empty()) {
-            // Seed with handy defaults
+        std::wstring path = m_dir + L"\\bookmarks.tsv";
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            // Seed with handy defaults ONLY on very first run
             items = {
                 {L"YouTube", L"https://www.youtube.com"},
                 {L"VK Видео", L"https://vkvideo.ru"},
@@ -256,6 +273,7 @@ public:
             };
             return items;
         }
+        std::wstring text = ReadUtf8File(path);
         for (const auto& line : SplitLinesW(text)) {
             size_t t = line.find(L'\t');
             if (t == std::wstring::npos) continue;
@@ -334,6 +352,34 @@ public:
             oss << SanitizeField(t.title.empty() ? t.url : t.title) << L'\t' << SanitizeField(t.url) << L"\r\n";
         }
         return WriteUtf8File(m_dir + L"\\session.tsv", oss.str());
+    }
+
+    std::vector<SidebarItem> LoadSidebar() const {
+        std::vector<SidebarItem> items;
+        std::wstring path = m_dir + L"\\sidebar.tsv";
+        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return DefaultSidebarItems();
+        }
+        std::wstring text = ReadUtf8File(path);
+        for (const auto& line : SplitLinesW(text)) {
+            size_t t1 = line.find(L'\t');
+            if (t1 == std::wstring::npos) continue;
+            size_t t2 = line.find(L'\t', t1 + 1);
+            if (t2 == std::wstring::npos) continue;
+            items.push_back({line.substr(0, t1), line.substr(t1 + 1, t2 - t1 - 1), line.substr(t2 + 1)});
+        }
+        return items;
+    }
+
+    bool SaveSidebar(const std::vector<SidebarItem>& items) const {
+        std::wostringstream oss;
+        for (const auto& it : items) {
+            if (it.url.empty()) continue;
+            oss << SanitizeField(it.label) << L'\t'
+                << SanitizeField(it.title) << L'\t'
+                << SanitizeField(it.url) << L"\r\n";
+        }
+        return WriteUtf8File(m_dir + L"\\sidebar.tsv", oss.str());
     }
 
 private:
