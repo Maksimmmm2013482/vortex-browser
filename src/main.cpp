@@ -18,6 +18,7 @@
 #include <gdiplus.h>
 #include <psapi.h>
 #include <commctrl.h>
+#include <commdlg.h>
 
 #include <algorithm>
 #include <chrono>
@@ -35,6 +36,7 @@
 #include "pages.hpp"
 #include "zapret.hpp"
 #include "updater.hpp"
+#include "icons.hpp"
 #include "webview_com.hpp"
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
@@ -73,6 +75,7 @@ static constexpr int TIMER_MEM_CHECK = 2001;
 static constexpr int TIMER_NOTES_SAVE = 2002;
 static constexpr int TIMER_STATUS_REFRESH = 2003;
 static constexpr int TIMER_ZAPRET_POLL = 2004;
+static constexpr int TIMER_TOOLTIP = 2005;
 static constexpr UINT WM_APP_UPDATE_READY = WM_APP + 42;
 
 // Theme colors (calm minimalist obsidian + subtle violet accent)
@@ -84,8 +87,8 @@ static const Gdiplus::Color COL_CARD_HOV(32, 255, 255, 255);
 static const Gdiplus::Color COL_TAB_ACT(30, 139, 92, 246);
 static const Gdiplus::Color COL_TAB_IDLE(0, 0, 0, 0);
 static const Gdiplus::Color COL_BORDER(28, 255, 255, 255);
-static const Gdiplus::Color COL_ACCENT(255, 139, 92, 246);
-static const Gdiplus::Color COL_ACCENT2(255, 167, 139, 250);
+static Gdiplus::Color COL_ACCENT(255, 139, 92, 246);
+static Gdiplus::Color COL_ACCENT2(255, 167, 139, 250);
 static const Gdiplus::Color COL_GOOD(255, 52, 211, 153);
 static const Gdiplus::Color COL_WARN(255, 251, 191, 36);
 static const Gdiplus::Color COL_DANGER(255, 248, 113, 113);
@@ -95,8 +98,10 @@ static const Gdiplus::Color COL_MUTED(255, 139, 139, 156);
 struct UiButton {
     RECT rc{};
     int id = 0;
+    int iconKind = 0;
     std::wstring label;
-    std::wstring tooltip;
+    std::wstring tipTitle;
+    std::wstring tipDesc;
     bool active = false;
     bool danger = false;
     bool accent = false;
@@ -194,6 +199,11 @@ static size_t g_blockedCount = 0;
 static std::wstring g_statusText = L"Готов к работе • Быстрый режим WebView2";
 static std::vector<UiButton> g_buttons;
 static int g_hoverId = -1;
+static int g_tipTargetId = -1;
+static HWND g_hwndTip = nullptr;
+static std::wstring g_tipTitle;
+static std::wstring g_tipDesc;
+static bool g_trackingMouse = false;
 static bool g_notesDirty = false;
 static bool g_internalOmniUpdate = false;
 
@@ -215,7 +225,137 @@ static void SleepInactiveTabs();
 static void BookmarkCurrentTab();
 static void SaveSessionNow();
 static void RestoreSessionOrHome();
+static void ApplyAlpha();
 static void ApplyMemoryTarget(Tab* tab, bool low);
+
+static bool ParseHexRgb(const std::wstring& hex, BYTE& r, BYTE& g, BYTE& b) {
+    std::wstring h = hex;
+    if (!h.empty() && h[0] == L'#') h.erase(0, 1);
+    if (h.size() != 6) return false;
+    unsigned int rv = 0, gv = 0, bv = 0;
+    if (swscanf_s(h.c_str(), L"%02x%02x%02x", &rv, &gv, &bv) != 3) return false;
+    r = static_cast<BYTE>(rv);
+    g = static_cast<BYTE>(gv);
+    b = static_cast<BYTE>(bv);
+    return true;
+}
+
+static void ApplyThemeColors() {
+    BYTE r = 139, g = 92, b = 246;
+    if (ParseHexRgb(g_settings.accentHex, r, g, b)) {
+        COL_ACCENT = Gdiplus::Color(255, r, g, b);
+        COL_ACCENT2 = Gdiplus::Color(255,
+            static_cast<BYTE>(std::min(255, r + 28)),
+            static_cast<BYTE>(std::min(255, g + 28)),
+            static_cast<BYTE>(std::min(255, b + 28)));
+    }
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void PickBackgroundPhoto() {
+    wchar_t fileBuf[MAX_PATH] = {};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"Изображения (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp\0Все файлы (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.lpstrTitle = L"Выберите фото для фона Vortex Browser";
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    std::wstring src(fileBuf);
+    std::wstring ext = L".jpg";
+    size_t dot = src.rfind(L'.');
+    if (dot != std::wstring::npos) ext = src.substr(dot);
+    std::wstring dst = g_storage.Dir() + L"\\custom_bg" + ext;
+    if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+        g_settings.bgImagePath = dst;
+        g_storage.SaveSettings(g_settings);
+    }
+}
+
+static void ApplySettingsPreset(const std::wstring& presetId) {
+    g_settings.presetName = presetId;
+    if (presetId == L"speed") {
+        g_settings.adBlockEnabled = true;
+        g_settings.memorySaverEnabled = true;
+        g_settings.sleepAfterMinutes = 2;
+        g_settings.alphaPercent = 100;
+        g_gameMode = true;
+    } else if (presetId == L"quality") {
+        g_settings.adBlockEnabled = true;
+        g_settings.memorySaverEnabled = false;
+        g_settings.sleepAfterMinutes = 30;
+        g_settings.alphaPercent = 100;
+        g_gameMode = false;
+    } else if (presetId == L"gaming") {
+        g_settings.adBlockEnabled = true;
+        g_settings.memorySaverEnabled = true;
+        g_settings.sleepAfterMinutes = 1;
+        g_settings.alphaPercent = 95;
+        g_gameMode = true;
+    } else {
+        g_settings.presetName = L"balanced";
+        g_settings.adBlockEnabled = true;
+        g_settings.memorySaverEnabled = true;
+        g_settings.sleepAfterMinutes = 5;
+        g_settings.alphaPercent = 100;
+        g_gameMode = false;
+    }
+    for (const auto& t : g_tabs) ApplyMemoryTarget(t.get(), g_gameMode);
+    if (g_gameMode) SleepInactiveTabs();
+    ApplyAlpha();
+    g_storage.SaveSettings(g_settings);
+    RedrawChrome();
+}
+
+static void ApplySettingCommand(const std::wstring& url) {
+    size_t q = url.find(L'?');
+    if (q == std::wstring::npos) return;
+    std::wstring query = url.substr(q + 1);
+    size_t eq = query.find(L'=');
+    if (eq == std::wstring::npos) return;
+    std::wstring k = query.substr(0, eq);
+    std::wstring v = query.substr(eq + 1);
+
+    if (k == L"preset") {
+        ApplySettingsPreset(v);
+        return;
+    } else if (k == L"adblock") {
+        g_settings.adBlockEnabled = (v == L"1");
+    } else if (k == L"search") {
+        g_settings.useYandexSearch = (v == L"yandex");
+    } else if (k == L"memsaver") {
+        g_settings.memorySaverEnabled = (v == L"1");
+    } else if (k == L"sleep") {
+        int m = _wtoi(v.c_str());
+        if (m >= 1 && m <= 60) g_settings.sleepAfterMinutes = m;
+    } else if (k == L"gamemode") {
+        g_gameMode = (v == L"1");
+        for (const auto& t : g_tabs) ApplyMemoryTarget(t.get(), g_gameMode);
+        if (g_gameMode) SleepInactiveTabs();
+    } else if (k == L"alpha") {
+        int a = _wtoi(v.c_str());
+        if (a >= 0 && a <= 100) {
+            g_settings.alphaPercent = a;
+            ApplyAlpha();
+        }
+    } else if (k == L"accent" && v.size() == 6) {
+        g_settings.accentHex = L"#" + v;
+        ApplyThemeColors();
+    } else if (k == L"bg" && v.size() == 6) {
+        g_settings.bgHex = L"#" + v;
+    } else if (k == L"topmost") {
+        g_settings.alwaysOnTop = (v == L"1");
+        SetWindowPos(g_hwnd, g_settings.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else if (k == L"restore") {
+        g_settings.restoreSession = (v == L"1");
+    }
+    g_storage.SaveSettings(g_settings);
+    RedrawChrome();
+}
 static void RecordHistory(const std::wstring& title, const std::wstring& url);
 static void RefreshOmniFromActive();
 static void ShowStatus(const std::wstring& text);
@@ -303,6 +443,10 @@ static void SaveSessionNow() {
 }
 
 static void RestoreSessionOrHome() {
+    if (!g_settings.restoreSession) {
+        CreateTab(L"vortex://home", true);
+        return;
+    }
     SessionData sd = g_storage.LoadSession();
     if (sd.tabs.empty()) {
         CreateTab(L"vortex://home", true);
@@ -401,11 +545,11 @@ static void RenderInternalPage(Tab* tab, const std::wstring& vortexUrl) {
         html = BuildHistoryPageHtml(g_history);
     } else if (vortexUrl == L"vortex://settings") {
         tab->title = L"Настройки";
-        html = BuildSettingsPageHtml(g_settings, g_blockedCount);
+        html = BuildSettingsPageHtml(g_settings, g_blockedCount, g_gameMode);
     } else if (vortexUrl == L"vortex://zapret") {
         tab->title = L"Zapret 2.0";
         ParseZapretResult(g_storage.Dir(), g_zapret);
-        html = BuildZapretPageHtml(g_zapret, ListZapretPresets(g_zapret.dir));
+        html = BuildZapretPageHtml(g_zapret, ListZapretPresets(g_zapret.dir), &g_settings);
     } else {
         tab->title = L"Новая вкладка";
         html = BuildHomePageHtml(g_settings, g_blockedCount, g_tabs.size(), CountSleepingTabs(), GetProcessRamMb());
@@ -500,10 +644,81 @@ static void ConfigureTabWebView(Tab* tab) {
                 CoTaskMemFree(uri);
                 if (u.rfind(L"vortex://", 0) == 0) {
                     args->put_Cancel(TRUE);
-                    for (const auto& t : g_tabs) {
-                        if (t->id == tabId) {
-                            RenderInternalPage(t.get(), u);
-                            break;
+                    if (u.rfind(L"vortex://set?", 0) == 0) {
+                        ApplySettingCommand(u);
+                        for (const auto& t : g_tabs) {
+                            if (t->id == tabId) {
+                                RenderInternalPage(t.get(), L"vortex://settings");
+                                break;
+                            }
+                        }
+                    } else if (u == L"vortex://pickbg") {
+                        PickBackgroundPhoto();
+                        for (const auto& t : g_tabs) {
+                            if (t->id == tabId) {
+                                RenderInternalPage(t.get(), L"vortex://settings");
+                                break;
+                            }
+                        }
+                    } else if (u == L"vortex://clearbg") {
+                        g_settings.bgImagePath.clear();
+                        g_storage.SaveSettings(g_settings);
+                        for (const auto& t : g_tabs) {
+                            if (t->id == tabId) {
+                                RenderInternalPage(t.get(), L"vortex://settings");
+                                break;
+                            }
+                        }
+                    } else if (u.rfind(L"vortex://zapret?", 0) == 0) {
+                        std::wstring q = u.substr(16);
+                        if (q == L"action=auto") {
+                            if (!g_zapret.found) { g_zapret.dir = FindZapretDir(g_settings.zapretPath); g_zapret.found = !g_zapret.dir.empty(); }
+                            if (g_zapret.found && LaunchZapretAutoPick(g_storage.Dir(), g_zapret.dir, g_settings.zapretPreset)) {
+                                g_zapret.checking = true;
+                                g_zapret.summary = L"Подбор лучшего пресета (YT + Discord)...";
+                            }
+                        } else if (q == L"action=stop") {
+                            StopZapretElevated(g_storage.Dir());
+                            g_zapret.running = false;
+                            g_zapret.checking = false;
+                            g_zapret.summary = L"Остановлен";
+                        } else if (q.rfind(L"preset=", 0) == 0) {
+                            std::wstring enc = q.substr(7);
+                            std::string utf8;
+                            for (size_t i = 0; i < enc.size(); ++i) {
+                                if (enc[i] == L'+' ) { utf8.push_back(' '); }
+                                else if (enc[i] == L'%' && i + 2 < enc.size()) {
+                                    unsigned int val = 0;
+                                    swscanf_s(enc.substr(i + 1, 2).c_str(), L"%02x", &val);
+                                    utf8.push_back(static_cast<char>(val));
+                                    i += 2;
+                                } else {
+                                    utf8.push_back(static_cast<char>(enc[i]));
+                                }
+                            }
+                            std::wstring pname = Utf8ToWide(utf8);
+                            if (!g_zapret.found) { g_zapret.dir = FindZapretDir(g_settings.zapretPath); g_zapret.found = !g_zapret.dir.empty(); }
+                            if (g_zapret.found && LaunchZapretPreset(g_storage.Dir(), g_zapret.dir, pname)) {
+                                g_settings.zapretPreset = pname;
+                                g_storage.SaveSettings(g_settings);
+                                g_zapret.activePreset = pname;
+                                g_zapret.checking = true;
+                                g_zapret.summary = L"Запускаем " + pname + L"...";
+                            }
+                        }
+                        RedrawChrome();
+                        for (const auto& t : g_tabs) {
+                            if (t->id == tabId) {
+                                RenderInternalPage(t.get(), L"vortex://zapret");
+                                break;
+                            }
+                        }
+                    } else {
+                        for (const auto& t : g_tabs) {
+                            if (t->id == tabId) {
+                                RenderInternalPage(t.get(), u);
+                                break;
+                            }
                         }
                     }
                 }
@@ -813,7 +1028,8 @@ static void ApplyAlpha() {
     LONG ex = GetWindowLongW(g_hwnd, GWL_EXSTYLE);
     if (g_settings.alphaPercent < 100) {
         SetWindowLongW(g_hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
-        BYTE b = static_cast<BYTE>(g_settings.alphaPercent * 255 / 100);
+        int eff = std::max(15, g_settings.alphaPercent); // safety floor so window never vanishes
+        BYTE b = static_cast<BYTE>(eff * 255 / 100);
         SetLayeredWindowAttributes(g_hwnd, 0, b, LWA_ALPHA);
     } else {
         SetWindowLongW(g_hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
@@ -873,55 +1089,60 @@ static void LayoutControls() {
 
     g_buttons.clear();
 
-    // Window buttons (top-right, minimalist)
+    // Window buttons (top-right, crisp vector icons)
     int wx = w - 8;
-    g_buttons.push_back({{wx - 34, 5, wx, 31}, BTN_CLOSE, L"✕", L"Закрыть", false, true, false});
+    g_buttons.push_back({{wx - 34, 5, wx, 31}, BTN_CLOSE, 3, L"", L"Закрыть", L"Закрыть браузер (вкладки сохранятся)", false, true, false});
     wx -= 36;
-    g_buttons.push_back({{wx - 34, 5, wx, 31}, BTN_MAX, L"□", L"Развернуть", false, false, false});
+    g_buttons.push_back({{wx - 34, 5, wx, 31}, BTN_MAX, 2, L"", L"Развернуть", L"Развернуть или восстановить окно", false, false, false});
     wx -= 36;
-    g_buttons.push_back({{wx - 34, 5, wx, 31}, BTN_MIN, L"─", L"Свернуть", false, false, false});
+    g_buttons.push_back({{wx - 34, 5, wx, 31}, BTN_MIN, 1, L"", L"Свернуть", L"Свернуть окно в панель задач", false, false, false});
     wx -= 8;
 
-    // Tabs area
+    // Tabs area (always reserve clean space for the + button before window controls)
     int tabStart = W_SIDEBAR + 6;
-    int maxTabArea = std::max(120, wx - tabStart - 36);
+    int maxRightTabs = wx - 38;
+    int maxTabArea = std::max(100, maxRightTabs - tabStart);
     int nTabs = std::max(1, static_cast<int>(g_tabs.size()));
-    int tabW = std::clamp(maxTabArea / nTabs - 4, 86, 200);
+    int tabW = std::clamp(maxTabArea / nTabs - 4, 72, 200);
     int tx = tabStart;
     for (int i = 0; i < static_cast<int>(g_tabs.size()); ++i) {
-        if (tx + tabW > wx - 34) break;
+        if (tx + tabW > maxRightTabs) break;
         std::wstring label = g_tabs[static_cast<size_t>(i)]->title;
         if (g_tabs[static_cast<size_t>(i)]->sleeping) label = L"☾ " + label;
-        g_buttons.push_back({{tx, 5, tx + tabW, 31}, BTN_TAB_BASE + i, label, L"", i == g_activeIdx, false, i == g_splitIdx});
-        g_buttons.push_back({{tx + tabW - 22, 8, tx + tabW - 4, 28}, BTN_TAB_CLOSE_BASE + i, L"×", L"Закрыть вкладку", false, true, false});
+        g_buttons.push_back({{tx, 5, tx + tabW, 31}, BTN_TAB_BASE + i, 0, label, L"", L"", i == g_activeIdx, false, i == g_splitIdx});
+        g_buttons.push_back({{tx + tabW - 22, 8, tx + tabW - 4, 28}, BTN_TAB_CLOSE_BASE + i, 3, L"", L"Закрыть вкладку", L"Ctrl+W", false, true, false});
         tx += tabW + 4;
     }
-    g_buttons.push_back({{tx + 2, 5, tx + 28, 31}, BTN_NEW_TAB, L"+", L"Новая вкладка (Ctrl+T)", false, false, false});
+    int plusX = std::min(tx + 2, wx - 32);
+    g_buttons.push_back({{plusX, 5, plusX + 26, 31}, BTN_NEW_TAB, 4, L"", L"Новая вкладка", L"Открыть чистую вкладку (Ctrl+T)", false, false, false});
 
-    // Toolbar buttons (flat, airy, minimal)
+    // Toolbar buttons (flat vector icons)
     int ty = H_TABBAR + 5;
     int th = 29;
     int x = W_SIDEBAR + 6;
-    g_buttons.push_back({{x, ty, x + 28, ty + th}, BTN_BACK, L"←", L"Назад", false, false, false}); x += 30;
-    g_buttons.push_back({{x, ty, x + 28, ty + th}, BTN_FWD, L"→", L"Вперёд", false, false, false}); x += 30;
-    g_buttons.push_back({{x, ty, x + 28, ty + th}, BTN_RELOAD, L"↻", L"Обновить (F5)", false, false, false}); x += 30;
-    g_buttons.push_back({{x, ty, x + 28, ty + th}, BTN_HOME, L"⌂", L"Домой", false, false, false}); x += 34;
+    g_buttons.push_back({{x, ty, x + 28, ty + th}, BTN_BACK, 5, L"", L"Назад", L"Предыдущая страница (Alt+←)", false, false, false}); x += 30;
+    g_buttons.push_back({{x, ty, x + 28, ty + th}, BTN_FWD, 6, L"", L"Вперёд", L"Следующая страница (Alt+→)", false, false, false}); x += 30;
+    g_buttons.push_back({{x, ty, x + 28, ty + th}, BTN_RELOAD, 7, L"", L"Обновить", L"Перезагрузить страницу (F5)", false, false, false}); x += 30;
+    g_buttons.push_back({{x, ty, x + 28, ty + th}, BTN_HOME, 8, L"", L"Домой", L"Открыть стартовую страницу", false, false, false}); x += 34;
 
-    // Right toolbar action pills (compact, clean)
+    // Right toolbar action icons with clear tooltips
     int rx = w - 8;
-    auto addRight = [&](int id, int bw, const std::wstring& lbl, bool active, bool accent = false) {
-        g_buttons.push_back({{rx - bw, ty, rx, ty + th}, id, lbl, L"", active, false, accent});
+    auto addRight = [&](int id, int bw, int iconKind, const std::wstring& tt, const std::wstring& td, bool active, bool accent = false) {
+        g_buttons.push_back({{rx - bw, ty, rx, ty + th}, id, iconKind, L"", tt, td, active, false, accent});
         rx -= (bw + 3);
     };
-    addRight(BTN_SETTINGS, 28, L"⚙", false);
-    addRight(BTN_TOPMOST, 28, L"⌃", g_settings.alwaysOnTop, true);
-    addRight(BTN_GAME_MODE, 28, L"⚡", g_gameMode, true);
-    addRight(BTN_SLEEP_INACTIVE, 28, L"☾", false);
-    addRight(BTN_SPLIT, 28, L"◫", g_splitMode, true);
-    addRight(BTN_ZAPRET, 34, g_zapret.checking ? L"ZP" : L"ZP", g_zapret.running, g_zapret.checking);
-    std::wstring abLabel = L"AB";
-    addRight(BTN_ADBLOCK, 34, abLabel, g_settings.adBlockEnabled, false);
-    addRight(BTN_STAR, 28, IsBookmarked(ActiveTab() ? ActiveTab()->url : L"") ? L"★" : L"☆",
+    addRight(BTN_SETTINGS, 30, 15, L"Настройки", L"Параметры, Zapret и горячие клавиши", false);
+    addRight(BTN_TOPMOST, 30, 14, L"Поверх всех окон", L"Закрепить окно поверх игр и программ (F9)", g_settings.alwaysOnTop, true);
+    addRight(BTN_GAME_MODE, 30, 13, L"Игровой режим", L"Снижает расход ОЗУ и CPU во время игр", g_gameMode, true);
+    addRight(BTN_SLEEP_INACTIVE, 30, 12, L"Сон вкладок", L"Усыпляет фоновые вкладки, чтобы экономить ОЗУ", false);
+    addRight(BTN_SPLIT, 30, 11, L"Сплит-экран", L"Открыть две вкладки рядом в одном окне (Ctrl+Shift+S)", g_splitMode, true);
+    addRight(BTN_ZAPRET, 30, 18, L"Zapret 2.0 (YT + Discord)",
+             g_zapret.running ? L"Работает · Нажмите, чтобы остановить" : L"Автоподбор лучшего пресета для YouTube и Discord",
+             g_zapret.running, g_zapret.checking);
+    addRight(BTN_ADBLOCK, 30, 10, L"AdBlock",
+             g_settings.adBlockEnabled ? L"Блокировка рекламы включена (быстрые фильтры)" : L"Блокировка рекламы выключена",
+             g_settings.adBlockEnabled, false);
+    addRight(BTN_STAR, 30, 9, L"Закладка", L"Добавить или убрать текущий сайт из закладок (Ctrl+D)",
              IsBookmarked(ActiveTab() ? ActiveTab()->url : L""));
 
     // Omnibox positioned cleanly between left nav and right icons
@@ -931,27 +1152,27 @@ static void LayoutControls() {
         SetWindowPos(g_editOmni, nullptr, x + 12, ty + 5, omniW - 24, th - 10, SWP_NOZORDER);
     }
 
-    // Sidebar icons (clean ghost icons, no boxy clutter)
+    // Sidebar icons (clean monograms + vector utility icons)
     int sy = H_TOP + 8;
-    auto addSb = [&](int id, const wchar_t* lbl, bool active = false) {
-        g_buttons.push_back({{6, sy, W_SIDEBAR - 6, sy + 32}, id, lbl, L"", active, false, false});
+    auto addSb = [&](int id, const wchar_t* lbl, const wchar_t* tt, const wchar_t* td, bool active = false) {
+        g_buttons.push_back({{6, sy, W_SIDEBAR - 6, sy + 32}, id, 0, lbl, tt, td, active, false, false});
         sy += 36;
     };
-    addSb(SB_YT, L"YT");
-    addSb(SB_VK, L"VK");
-    addSb(SB_RP, L"RP");
-    addSb(SB_TG, L"TG");
-    addSb(SB_GH, L"GH");
-    addSb(SB_TRANS, L"AЯ");
+    addSb(SB_YT, L"YT", L"YouTube", L"Открыть YouTube в новой вкладке");
+    addSb(SB_VK, L"VK", L"VK Видео", L"Открыть VK Видео в новой вкладке");
+    addSb(SB_RP, L"RP", L"Point RP", L"Открыть форум Point RP");
+    addSb(SB_TG, L"TG", L"Telegram Web", L"Открыть Telegram в браузере");
+    addSb(SB_GH, L"GH", L"GitHub", L"Открыть GitHub в новой вкладке");
+    addSb(SB_TRANS, L"AЯ", L"Переводчик", L"Открыть Яндекс Переводчик");
 
     int botY = h - H_STATUS - 38;
-    auto addSbBot = [&](int id, const wchar_t* lbl, bool active = false) {
-        g_buttons.push_back({{6, botY, W_SIDEBAR - 6, botY + 32}, id, lbl, L"", active, false, false});
+    auto addSbBot = [&](int id, int iconKind, const wchar_t* tt, const wchar_t* td, bool active = false) {
+        g_buttons.push_back({{6, botY, W_SIDEBAR - 6, botY + 32}, id, iconKind, L"", tt, td, active, false, false});
         botY -= 36;
     };
-    addSbBot(SB_HISTORY, L"ИС");
-    addSbBot(SB_BOOKMARKS, L"★");
-    addSbBot(SB_NOTES, L"ЗМ", g_notesOpen);
+    addSbBot(SB_HISTORY, 17, L"История", L"Недавно открытые сайты (Ctrl+H)");
+    addSbBot(SB_BOOKMARKS, 9, L"Закладки", L"Сохранённые сайты (Ctrl+B)");
+    addSbBot(SB_NOTES, 16, L"Быстрые заметки", L"Выдвижной блокнот с автосохранением (Ctrl+N)", g_notesOpen);
 
     UpdateWebViewBounds();
 }
@@ -1056,11 +1277,7 @@ static void PaintWindow(HDC hdc) {
 
                 if (isTabClose) {
                     if (isHover) DrawPill(g, b.rc, Gdiplus::Color(200, 239, 68, 68), Gdiplus::Color(220, 248, 113, 113), 5.0f);
-                    Gdiplus::SolidBrush brC(isHover ? COL_TEXT : COL_MUTED);
-                    g.DrawString(b.label.c_str(), -1, &fBtn,
-                                 Gdiplus::RectF(static_cast<float>(b.rc.left), static_cast<float>(b.rc.top),
-                                                static_cast<float>(b.rc.right - b.rc.left), static_cast<float>(b.rc.bottom - b.rc.top)),
-                                 &sfCenter, &brC);
+                    DrawVectorIcon(g, 3, b.rc, isHover ? COL_TEXT : COL_MUTED, false);
                     continue;
                 }
 
@@ -1086,6 +1303,13 @@ static void PaintWindow(HDC hdc) {
                 Gdiplus::Color textCol = (b.active || isHover || isTab) ? COL_TEXT : COL_MUTED;
                 if (b.active && !b.accent && !isTab) textCol = COL_GOOD;
                 if (b.active && b.accent && !isTab) textCol = COL_ACCENT2;
+
+                if (b.iconKind > 0) {
+                    bool fillIcon = (b.active || (b.id == BTN_STAR && b.active));
+                    DrawVectorIcon(g, b.iconKind, b.rc, textCol, fillIcon);
+                    continue;
+                }
+
                 Gdiplus::SolidBrush brText(textCol);
                 Gdiplus::RectF tr(static_cast<float>(b.rc.left + (isTab ? 10 : 2)),
                                   static_cast<float>(b.rc.top),
@@ -1107,6 +1331,86 @@ static void PaintWindow(HDC hdc) {
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
+}
+
+static void HideTooltipCard() {
+    KillTimer(g_hwnd, TIMER_TOOLTIP);
+    g_tipTargetId = -1;
+    if (g_hwndTip && IsWindowVisible(g_hwndTip)) {
+        ShowWindow(g_hwndTip, SW_HIDE);
+    }
+}
+
+static LRESULT CALLBACK TipWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        int w = rc.right - rc.left;
+        int h = rc.bottom - rc.top;
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+        HBITMAP old = static_cast<HBITMAP>(SelectObject(mem, bmp));
+        {
+            Gdiplus::Graphics g(mem);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+            Gdiplus::SolidBrush bg(Gdiplus::Color(255, 24, 24, 34));
+            g.FillRectangle(&bg, 0, 0, w, h);
+            Gdiplus::Pen border(Gdiplus::Color(110, 139, 92, 246), 1.0f);
+            g.DrawRectangle(&border, 0, 0, w - 1, h - 1);
+            Gdiplus::Font fT(L"Segoe UI", 9.0f, Gdiplus::FontStyleBold);
+            Gdiplus::Font fD(L"Segoe UI", 8.2f, Gdiplus::FontStyleRegular);
+            Gdiplus::SolidBrush brT(COL_TEXT);
+            Gdiplus::SolidBrush brD(COL_MUTED);
+            g.DrawString(g_tipTitle.c_str(), -1, &fT, Gdiplus::PointF(10.0f, 7.0f), &brT);
+            g.DrawString(g_tipDesc.c_str(), -1, &fD,
+                         Gdiplus::RectF(10.0f, 25.0f, static_cast<float>(w - 20), static_cast<float>(h - 30)),
+                         nullptr, &brD);
+        }
+        BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ShowTooltipForButton(int btnId) {
+    if (!g_hwndTip) return;
+    const UiButton* found = nullptr;
+    for (const auto& b : g_buttons) {
+        if (b.id == btnId) { found = &b; break; }
+    }
+    if (!found || found->tipTitle.empty()) {
+        HideTooltipCard();
+        return;
+    }
+    g_tipTitle = found->tipTitle;
+    g_tipDesc = found->tipDesc;
+
+    int tw = std::clamp(static_cast<int>(std::max(g_tipTitle.size(), g_tipDesc.size()) * 7 + 26), 170, 320);
+    int th = g_tipDesc.empty() ? 32 : 50;
+
+    POINT pt{found->rc.left, found->rc.bottom + 6};
+    if (found->rc.right <= W_SIDEBAR) {
+        pt.x = found->rc.right + 8;
+        pt.y = found->rc.top;
+    }
+    ClientToScreen(g_hwnd, &pt);
+
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi);
+    if (pt.x + tw > mi.rcWork.right - 8) pt.x = mi.rcWork.right - tw - 8;
+    if (pt.y + th > mi.rcWork.bottom - 8) pt.y = mi.rcWork.bottom - th - 8;
+
+    SetWindowPos(g_hwndTip, HWND_TOPMOST, pt.x, pt.y, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_hwndTip, nullptr, FALSE);
 }
 
 static int HitTestButton(int x, int y) {
@@ -1243,16 +1547,39 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND:
             return 1;
         case WM_MOUSEMOVE: {
+            if (!g_trackingMouse) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+                g_trackingMouse = true;
+            }
             int x = GET_X_LPARAM(lp);
             int y = GET_Y_LPARAM(lp);
             int hid = HitTestButton(x, y);
             if (hid != g_hoverId) {
                 g_hoverId = hid;
                 InvalidateRect(hwnd, nullptr, FALSE);
+                HideTooltipCard();
+                if (hid != -1) {
+                    g_tipTargetId = hid;
+                    SetTimer(hwnd, TIMER_TOOLTIP, 220, nullptr);
+                }
             }
             return 0;
         }
+        case WM_MOUSELEAVE: {
+            g_trackingMouse = false;
+            if (g_hoverId != -1) {
+                g_hoverId = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            HideTooltipCard();
+            return 0;
+        }
         case WM_LBUTTONDOWN: {
+            HideTooltipCard();
             int x = GET_X_LPARAM(lp);
             int y = GET_Y_LPARAM(lp);
             int hid = HitTestButton(x, y);
@@ -1303,19 +1630,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g_notesDirty = false;
             } else if (wp == TIMER_STATUS_REFRESH) {
                 InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (wp == TIMER_TOOLTIP) {
+                KillTimer(hwnd, TIMER_TOOLTIP);
+                if (g_tipTargetId != -1 && g_tipTargetId == g_hoverId) {
+                    ShowTooltipForButton(g_tipTargetId);
+                }
             } else if (wp == TIMER_ZAPRET_POLL) {
                 bool prevRun = g_zapret.running;
                 bool prevChk = g_zapret.checking;
                 std::wstring prevPre = g_zapret.activePreset;
+                std::wstring prevSum = g_zapret.summary;
                 ParseZapretResult(g_storage.Dir(), g_zapret);
                 if (!g_zapret.activePreset.empty() && g_zapret.activePreset != g_settings.zapretPreset &&
                     g_zapret.activePreset != L"Прямой доступ") {
                     g_settings.zapretPreset = g_zapret.activePreset;
                     g_storage.SaveSettings(g_settings);
                 }
-                if (prevRun != g_zapret.running || prevChk != g_zapret.checking || prevPre != g_zapret.activePreset) {
+                if (prevRun != g_zapret.running || prevChk != g_zapret.checking ||
+                    prevPre != g_zapret.activePreset || prevSum != g_zapret.summary) {
                     if (!g_zapret.checking && !g_zapret.summary.empty() && prevChk) {
                         ShowStatus(L"Zapret: " + g_zapret.summary);
+                    }
+                    Tab* act = ActiveTab();
+                    if (act && act->url == L"vortex://zapret") {
+                        RenderInternalPage(act, L"vortex://zapret");
                     }
                     RedrawChrome();
                 }
@@ -1564,12 +1902,22 @@ static void RunSelfTestAndExit(int& outCode) {
     check(hIco != nullptr, "embedded_app_icon");
 
     // Auto-updater parser & version compare tests
-    check(IsVersionNewer(L"v1.4.0", L"1.3.0"), "updater_newer_minor");
-    check(!IsVersionNewer(L"v1.3.0", L"1.3.0"), "updater_same_version");
-    check(!IsVersionNewer(L"v1.2.9", L"1.3.0"), "updater_older_version");
-    std::string mockJson = R"({"tag_name":"v1.4.0","assets":[{"browser_download_url":"https://github.com/Maksimmmm2013482/vortex-browser/releases/download/v1.4.0/Vortex.exe"}]})";
-    auto ui = ParseLatestReleaseJson(mockJson, L"1.3.0");
-    check(ui.available && ui.tag == L"v1.4.0" && ui.downloadUrl.find(L"Vortex.exe") != std::wstring::npos, "updater_parse_release");
+    check(IsVersionNewer(L"v1.5.0", L"1.4.0"), "updater_newer_minor");
+    check(!IsVersionNewer(L"v1.4.0", L"1.4.0"), "updater_same_version");
+    check(!IsVersionNewer(L"v1.3.9", L"1.4.0"), "updater_older_version");
+    std::string mockJson = R"({"tag_name":"v1.5.0","assets":[{"browser_download_url":"https://github.com/Maksimmmm2013482/vortex-browser/releases/download/v1.5.0/Vortex.exe"}]})";
+    auto ui = ParseLatestReleaseJson(mockJson, L"1.4.0");
+    check(ui.available && ui.tag == L"v1.5.0" && ui.downloadUrl.find(L"Vortex.exe") != std::wstring::npos, "updater_parse_release");
+
+    // Settings presets, sliders & custom background HTML checks
+    std::wstring sp = BuildSettingsPageHtml(s, 7, false);
+    check(sp.find(L"vortex://set?preset=speed") != std::wstring::npos &&
+          sp.find(L"vortex://set?preset=quality") != std::wstring::npos &&
+          sp.find(L"vortex://pickbg") != std::wstring::npos &&
+          sp.find(L"type='range' min='0' max='100'") != std::wstring::npos &&
+          sp.find(L"type='color'") != std::wstring::npos, "page_settings_presets");
+    BYTE pr = 0, pg = 0, pb = 0;
+    check(ParseHexRgb(L"#3b82f6", pr, pg, pb) && pr == 0x3b && pg == 0x82 && pb == 0xf6, "parse_hex_rgb");
 
     // Cleanup temp test files
     DeleteFileW((tmpDir + L"\\settings.ini").c_str());
@@ -1604,6 +1952,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     }
 
     g_settings = g_storage.LoadSettings();
+    ApplyThemeColors();
     g_bookmarks = g_storage.LoadBookmarks();
     g_history = g_storage.LoadHistory();
     g_zapret.dir = FindZapretDir(g_settings.zapretPath);
@@ -1648,6 +1997,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     DWORD corner = DWMWCP_ROUND;
     DwmSetWindowAttribute(g_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
     ApplyAlpha();
+
+    WNDCLASSEXW tipWc{};
+    tipWc.cbSize = sizeof(tipWc);
+    tipWc.lpfnWndProc = TipWndProc;
+    tipWc.hInstance = hInst;
+    tipWc.lpszClassName = L"VortexTooltipClass";
+    RegisterClassExW(&tipWc);
+    g_hwndTip = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+        tipWc.lpszClassName, L"", WS_POPUP,
+        0, 0, 220, 48, g_hwnd, nullptr, hInst, nullptr);
+    if (g_hwndTip) {
+        DWORD tipCorner = DWMWCP_ROUND;
+        DwmSetWindowAttribute(g_hwndTip, DWMWA_WINDOW_CORNER_PREFERENCE, &tipCorner, sizeof(tipCorner));
+    }
 
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
