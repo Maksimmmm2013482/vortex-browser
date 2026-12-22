@@ -49,6 +49,11 @@ build.bat
 
 Готовый автономный файл появится в `bin\Vortex.exe`.
 
+## Обратная связь
+
+- **Telegram:** [@kowisl](https://t.me/kowisl)
+- **Discord:** `obseesion`
+
 ## Лицензия
 
 MIT — см. [LICENSE](LICENSE).
