@@ -1,0 +1,7 @@
+bin/
+deps/
+*.o
+*.log
+*.tmp
+WebView2Data/
+data/
