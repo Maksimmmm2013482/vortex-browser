@@ -8,7 +8,7 @@
 
 namespace Vortex {
 
-static constexpr const wchar_t* VORTEX_VERSION = L"1.4.0";
+static constexpr const wchar_t* VORTEX_VERSION = L"1.5.0";
 static constexpr const wchar_t* VORTEX_UPDATE_HOST = L"api.github.com";
 static constexpr const wchar_t* VORTEX_UPDATE_PATH = L"/repos/Maksimmmm2013482/vortex-browser/releases/latest";
 
