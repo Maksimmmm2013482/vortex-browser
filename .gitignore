@@ -1,5 +1,12 @@
 bin/
-deps/
+deps/*
+!deps/webview2/
+deps/webview2/**
+!deps/webview2/**/
+!deps/webview2/LICENSE.txt
+!deps/webview2/NOTICE.txt
+!deps/webview2/build/native/include/WebView2.h
+!deps/webview2/build/native/x64/WebView2Loader.dll
 *.o
 *.log
 *.tmp
