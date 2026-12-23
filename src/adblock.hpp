@@ -240,7 +240,8 @@ inline std::wstring ResolveOmniboxInput(const std::wstring& input, bool useYande
     if (low == L"vortex://home" || low == L"vortex://newtab") return L"vortex://home";
     if (low == L"vortex://bookmarks" || low == L"vortex://history" ||
         low == L"vortex://settings" || low == L"vortex://zapret" ||
-        low == L"vortex://sidebar" || low == L"vortex://hotkeys") return low;
+        low == L"vortex://sidebar" || low == L"vortex://hotkeys" ||
+        low == L"vortex://downloads" || low == L"vortex://incognito") return low;
     if (LooksLikeUrl(s)) {
         if (low.rfind(L"http://", 0) == 0 ||
             low.rfind(L"https://", 0) == 0 ||
