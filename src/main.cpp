@@ -19,11 +19,13 @@
 #include <psapi.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -78,6 +80,8 @@ static constexpr int TIMER_STATUS_REFRESH = 2003;
 static constexpr int TIMER_ZAPRET_POLL = 2004;
 static constexpr int TIMER_TOOLTIP = 2005;
 static constexpr UINT WM_APP_UPDATE_READY = WM_APP + 42;
+static constexpr UINT WM_APP_NO_UPDATE = WM_APP + 43;
+static constexpr UINT WM_APP_FAVICON_READY = WM_APP + 55;
 
 // Theme colors (calm minimalist obsidian + subtle violet accent)
 static const Gdiplus::Color COL_BG(255, 15, 15, 20);
@@ -153,19 +157,28 @@ struct Tab {
     bool sleeping = false;
     bool pinned = false;
     bool muted = false;
+    bool incognito = false;
     bool canBack = false;
     bool canFwd = false;
     bool isInternal = true;
+    bool navigating = false;
+    UINT64 navigationId = 0;
     std::chrono::steady_clock::time_point lastActive = std::chrono::steady_clock::now();
 
     ICoreWebView2Controller* controller = nullptr;
     ICoreWebView2* webview = nullptr;
 
-    ~Tab() {
+    void ReleaseWebView() {
         if (controller) controller->Close();
         SafeRelease(webview);
         SafeRelease(controller);
+        ready = false;
+        navigating = false;
+        canBack = false;
+        canFwd = false;
     }
+
+    ~Tab() { ReleaseWebView(); }
 };
 
 // Global app state
@@ -192,8 +205,15 @@ static std::vector<HistoryItem> g_history;
 static std::vector<SidebarItem> g_sidebar;
 static std::vector<HotkeyBinding> g_hotkeys;
 static std::vector<SessionTab> g_closedTabs;
+static std::vector<DownloadItem> g_downloads;
+static std::map<std::wstring, double> g_zoomMap;
 static HWND g_hwndHotkeys = nullptr;
 static HWND g_hwndSettings = nullptr;
+static HWND g_hwndFind = nullptr;
+static HWND g_editFind = nullptr;
+static HWND g_hwndSuggest = nullptr;
+static std::vector<std::wstring> g_suggestUrls;
+static std::vector<std::wstring> g_suggestTitles;
 static ICoreWebView2Controller* g_setCtrl = nullptr;
 static ICoreWebView2* g_setWv = nullptr;
 static bool g_setCreating = false;
@@ -204,6 +224,11 @@ static int g_nextTabId = 1;
 static int g_activeIdx = -1;
 static int g_splitIdx = -1;
 static bool g_splitMode = false;
+static float g_splitRatio = 0.50f;
+static bool g_dragSplit = false;
+static int g_dragTabIdx = -1;
+static int g_dragStartX = 0;
+static bool g_dragMoved = false;
 static bool g_notesOpen = false;
 static bool g_gameMode = false;
 static bool g_fullscreen = false;
@@ -225,7 +250,7 @@ static bool g_internalOmniUpdate = false;
 static void LayoutControls();
 static void UpdateWebViewBounds();
 static void RedrawChrome();
-static void CreateTab(const std::wstring& url, bool switchTo = true);
+static void CreateTab(const std::wstring& url, bool switchTo = true, bool incognito = false);
 static void CloseTab(int idx);
 static void ActivateTab(int idx);
 static void NavigateTab(Tab* tab, const std::wstring& rawUrl);
@@ -450,8 +475,10 @@ static void RecordHistory(const std::wstring& title, const std::wstring& url) {
 static void SaveSessionNow() {
     if (g_tabs.empty()) return;
     SessionData sd;
-    sd.activeIndex = (g_activeIdx >= 0 && g_activeIdx < static_cast<int>(g_tabs.size())) ? g_activeIdx : 0;
+    sd.activeIndex = 0;
     for (const auto& t : g_tabs) {
+        if (t->incognito) continue;
+        if (t.get() == ActiveTab()) sd.activeIndex = static_cast<int>(sd.tabs.size());
         std::wstring u = t->url.empty() ? t->pendingUrl : t->url;
         if (u.empty() || u == L"about:blank" || u.rfind(L"data:", 0) == 0) u = L"vortex://home";
         sd.tabs.push_back({t->title.empty() ? u : t->title, u});
@@ -477,7 +504,7 @@ static void RestoreSessionOrHome() {
         tab->url = sd.tabs[i].url;
         tab->pendingUrl = sd.tabs[i].url;
         tab->isInternal = (tab->url.rfind(L"vortex://", 0) == 0);
-        tab->sleeping = (static_cast<int>(i) != sd.activeIndex && !tab->isInternal);
+        tab->sleeping = static_cast<int>(i) != sd.activeIndex;
         g_tabs.push_back(std::move(tab));
     }
     ActivateTab(sd.activeIndex);
@@ -522,7 +549,9 @@ static void SuspendTab(Tab* tab) {
 }
 
 static void ResumeTab(Tab* tab) {
-    if (!tab || !tab->webview) return;
+    if (!tab) return;
+    tab->lastActive = std::chrono::steady_clock::now();
+    if (!tab->webview) return;
     if (tab->sleeping) {
         ICoreWebView2_3* wv3 = nullptr;
         if (SUCCEEDED(tab->webview->QueryInterface(__uuidof(ICoreWebView2_3), reinterpret_cast<void**>(&wv3))) && wv3) {
@@ -532,7 +561,51 @@ static void ResumeTab(Tab* tab) {
         tab->sleeping = false;
     }
     ApplyMemoryTarget(tab, g_gameMode);
-    tab->lastActive = std::chrono::steady_clock::now();
+}
+
+static bool CanUnloadBackgroundTab(const Tab& tab) {
+    if (!tab.ready || !tab.webview || tab.navigating ||
+        &tab == ActiveTab() || &tab == SplitTab() || tab.pinned || tab.incognito) return false;
+    if (!tab.isInternal && tab.url.rfind(L"https://", 0) != 0 &&
+        tab.url.rfind(L"http://", 0) != 0) return false;
+
+    ICoreWebView2_8* audio = nullptr;
+    if (FAILED(tab.webview->QueryInterface(__uuidof(ICoreWebView2_8), reinterpret_cast<void**>(&audio))))
+        return false;
+    BOOL playing = FALSE;
+    HRESULT hr = audio->get_IsDocumentPlayingAudio(&playing);
+    audio->Release();
+    return SUCCEEDED(hr) && !playing;
+}
+
+static void ReclaimBackgroundMemory() {
+    // Keep download operations attached to their original WebViews.
+    if (std::any_of(g_downloads.begin(), g_downloads.end(),
+                    [](const DownloadItem& item) { return item.state == 0; })) return;
+
+    Tab* newest = nullptr;
+    std::vector<Tab*> candidates;
+    for (const auto& tab : g_tabs) {
+        if (!CanUnloadBackgroundTab(*tab)) continue;
+        candidates.push_back(tab.get());
+        if (!newest || tab->lastActive > newest->lastActive) newest = tab.get();
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    auto timeout = std::chrono::minutes(g_settings.sleepAfterMinutes);
+    bool released = false;
+    for (auto* tab : candidates) {
+        // Keep one recently used background tab for fast back-and-forth switching.
+        if (tab == newest && now - tab->lastActive < timeout) {
+            ApplyMemoryTarget(tab, true);
+            continue;
+        }
+        tab->pendingUrl = tab->url;
+        tab->ReleaseWebView();
+        tab->sleeping = true;
+        released = true;
+    }
+    if (released) RedrawChrome();
 }
 
 static void SleepInactiveTabs() {
@@ -604,7 +677,7 @@ static void ShowTabContextMenu(int tabIdx, POINT screenPt) {
     if (!hMenu) return;
 
     enum MenuCmd {
-        M_NEW = 1, M_RELOAD, M_RELOAD_ALL, M_DUP, M_PIN, M_MUTE,
+        M_NEW = 1, M_INCOGNITO, M_RELOAD, M_RELOAD_ALL, M_DUP, M_PIN, M_MUTE,
         M_CLOSE, M_CLOSE_OTHERS, M_CLOSE_LEFT, M_CLOSE_RIGHT, M_RESTORE, M_SETTINGS
     };
 
@@ -617,6 +690,7 @@ static void ShowTabContextMenu(int tabIdx, POINT screenPt) {
     }
 
     AppendMenuW(hMenu, MF_STRING, M_NEW, L"Новая вкладка\tCtrl+T");
+    AppendMenuW(hMenu, MF_STRING, M_INCOGNITO, L"Приватная вкладка (Инкогнито)\tCtrl+Shift+N");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, M_RELOAD, L"Обновить\tCtrl+R");
     AppendMenuW(hMenu, MF_STRING, M_RELOAD_ALL, L"Обновить все открытые вкладки");
@@ -636,7 +710,8 @@ static void ShowTabContextMenu(int tabIdx, POINT screenPt) {
     DestroyMenu(hMenu);
 
     switch (cmd) {
-        case M_NEW: CreateTab(L"vortex://home", true); break;
+        case M_NEW: CreateTab(L"vortex://home", true, false); break;
+        case M_INCOGNITO: CreateTab(L"vortex://home", true, true); break;
         case M_RELOAD:
             if (tab->isInternal) RenderInternalPage(tab, tab->url);
             else if (tab->webview) tab->webview->Reload();
@@ -653,12 +728,17 @@ static void ShowTabContextMenu(int tabIdx, POINT screenPt) {
         case M_PIN: {
             tab->pinned = !tab->pinned;
             if (tab->pinned) {
+                Tab* active = ActiveTab();
+                Tab* split = SplitTab();
                 auto ptr = std::move(g_tabs[static_cast<size_t>(tabIdx)]);
                 g_tabs.erase(g_tabs.begin() + tabIdx);
                 size_t ins = 0;
                 while (ins < g_tabs.size() && g_tabs[ins]->pinned) ++ins;
                 g_tabs.insert(g_tabs.begin() + static_cast<ptrdiff_t>(ins), std::move(ptr));
-                g_activeIdx = static_cast<int>(ins);
+                for (size_t i = 0; i < g_tabs.size(); ++i) {
+                    if (g_tabs[i].get() == active) g_activeIdx = static_cast<int>(i);
+                    if (g_tabs[i].get() == split) g_splitIdx = static_cast<int>(i);
+                }
             }
             SaveSessionNow();
             RedrawChrome();
@@ -693,6 +773,323 @@ static void ShowTabContextMenu(int tabIdx, POINT screenPt) {
     }
 }
 
+static void EnableDarkMenus() {
+    if (HMODULE uxt = LoadLibraryW(L"uxtheme.dll")) {
+        using SetPreferredAppModeFn = int(WINAPI*)(int);
+        using FlushMenuThemesFn = void(WINAPI*)();
+        auto pSetMode = reinterpret_cast<SetPreferredAppModeFn>(reinterpret_cast<void*>(GetProcAddress(uxt, MAKEINTRESOURCEA(135))));
+        auto pFlush = reinterpret_cast<FlushMenuThemesFn>(reinterpret_cast<void*>(GetProcAddress(uxt, MAKEINTRESOURCEA(136))));
+        if (pSetMode) pSetMode(2); // ForceDark
+        if (pFlush) pFlush();
+    }
+}
+
+static void ApplyTabZoom(Tab* tab) {
+    if (!tab || !tab->controller || tab->isInternal) return;
+    std::wstring host = SanitizeHostFile(ExtractHostW(ToLowerAsciiW(tab->url)));
+    if (host.empty()) return;
+    auto it = g_zoomMap.find(host);
+    double z = (it != g_zoomMap.end()) ? it->second : 1.0;
+    tab->controller->put_ZoomFactor(z);
+}
+
+static void ChangeActiveZoom(double delta, bool reset) {
+    Tab* t = ActiveTab();
+    if (!t || !t->controller || t->isInternal) return;
+    std::wstring host = SanitizeHostFile(ExtractHostW(ToLowerAsciiW(t->url)));
+    if (host.empty()) return;
+    double cur = 1.0;
+    auto it = g_zoomMap.find(host);
+    if (it != g_zoomMap.end()) cur = it->second;
+    double next = reset ? 1.0 : std::clamp(cur + delta, 0.25, 3.0);
+    if (std::abs(next - 1.0) < 0.01) g_zoomMap.erase(host);
+    else g_zoomMap[host] = next;
+    g_storage.SaveZoomMap(g_zoomMap);
+    t->controller->put_ZoomFactor(next);
+}
+
+static void PickZapretFolder() {
+    BROWSEINFOW bi{};
+    bi.hwndOwner = g_hwnd;
+    bi.lpszTitle = L"Укажите папку с zapret-discord-youtube (где находятся файлы .bat)";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+    wchar_t path[MAX_PATH] = {};
+    if (SHGetPathFromIDListW(pidl, path) && path[0]) {
+        g_settings.zapretPath = path;
+        g_zapret.dir = path;
+        g_zapret.found = true;
+        g_storage.SaveSettings(g_settings);
+        RedrawChrome();
+    }
+    CoTaskMemFree(pidl);
+}
+
+static void ExportSettingsBundleDialog() {
+    wchar_t fileBuf[MAX_PATH] = L"vortex_config.vtx";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"Профиль Vortex (*.vtx)\0*.vtx\0Все файлы (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"vtx";
+    ofn.Flags = OFN_OVERWRITEPROMPT;
+    ofn.lpstrTitle = L"Экспорт настроек Vortex Browser";
+    if (!GetSaveFileNameW(&ofn)) return;
+    if (g_storage.ExportBundle(fileBuf)) {
+        MessageBoxW(g_hwnd, L"Профиль успешно сохранён!\n(настройки, панель сайтов, закладки, бинды и масштаб)", L"Vortex Browser", MB_ICONINFORMATION);
+    } else {
+        MessageBoxW(g_hwnd, L"Не удалось сохранить файл профиля.", L"Vortex Browser", MB_ICONERROR);
+    }
+}
+
+static void ImportSettingsBundleDialog() {
+    wchar_t fileBuf[MAX_PATH] = {};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"Профиль Vortex (*.vtx)\0*.vtx\0Все файлы (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    ofn.lpstrTitle = L"Импорт настроек Vortex Browser";
+    if (!GetOpenFileNameW(&ofn)) return;
+    if (g_storage.ImportBundle(fileBuf)) {
+        g_settings = g_storage.LoadSettings();
+        g_sidebar = g_storage.LoadSidebar();
+        g_bookmarks = g_storage.LoadBookmarks();
+        g_hotkeys = LoadHotkeys(g_storage.Dir());
+        g_zoomMap = g_storage.LoadZoomMap();
+        ApplyThemeColors();
+        ApplyAlpha();
+        RedrawChrome();
+        MessageBoxW(g_hwnd, L"Профиль успешно восстановлен!", L"Vortex Browser", MB_ICONINFORMATION);
+    } else {
+        MessageBoxW(g_hwnd, L"Файл повреждён или не является профилем Vortex (.vtx).", L"Vortex Browser", MB_ICONERROR);
+    }
+}
+
+static void TriggerManualUpdateCheck() {
+    HWND hMain = g_hwnd;
+    std::thread([hMain]() {
+        UpdateInfo info = CheckForUpdate();
+        if (!IsWindow(hMain)) return;
+        if (info.available) {
+            PostMessageW(hMain, WM_APP_UPDATE_READY, 0, reinterpret_cast<LPARAM>(new UpdateInfo(std::move(info))));
+        } else {
+            PostMessageW(hMain, WM_APP_NO_UPDATE, 0, 0);
+        }
+    }).detach();
+}
+
+static void RunFindInPage(const std::wstring& query, bool backward) {
+    Tab* t = ActiveTab();
+    if (!t || !t->webview || query.empty()) return;
+    std::wstring esc;
+    for (wchar_t c : query) {
+        if (c == L'\\' || c == L'\'') esc.push_back(L'\\');
+        if (c != L'\r' && c != L'\n') esc.push_back(c);
+    }
+    std::wstring js = L"window.find('" + esc + L"',false," + (backward ? L"true" : L"false") + L",true,false,false,false);";
+    t->webview->ExecuteScript(js.c_str(), nullptr);
+}
+
+static WNDPROC g_origFindProc = nullptr;
+static LRESULT CALLBACK FindEditSubProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+        wchar_t buf[256] = {};
+        GetWindowTextW(hwnd, buf, 256);
+        bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        RunFindInPage(buf, shift);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        if (g_hwndFind) ShowWindow(g_hwndFind, SW_HIDE);
+        return 0;
+    }
+    if (msg == WM_CHAR && (wp == VK_RETURN || wp == VK_ESCAPE)) return 0;
+    return CallWindowProcW(g_origFindProc, hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK FindWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        Gdiplus::Graphics g(hdc);
+        Gdiplus::SolidBrush bg(Gdiplus::Color(255, 24, 24, 34));
+        g.FillRectangle(&bg, 0, 0, rc.right, rc.bottom);
+        Gdiplus::Pen border(Gdiplus::Color(110, 139, 92, 246), 1.0f);
+        g.DrawRectangle(&border, 0, 0, rc.right - 1, rc.bottom - 1);
+        Gdiplus::Font f(L"Segoe UI", 9.0f, Gdiplus::FontStyleBold);
+        Gdiplus::SolidBrush br(COL_TEXT);
+        Gdiplus::StringFormat sf;
+        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        g.DrawString(L"↑", -1, &f, Gdiplus::RectF(214, 4, 26, 28), &sf, &br);
+        g.DrawString(L"↓", -1, &f, Gdiplus::RectF(242, 4, 26, 28), &sf, &br);
+        g.DrawString(L"×", -1, &f, Gdiplus::RectF(270, 4, 26, 28), &sf, &br);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_CTLCOLOREDIT) {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        SetTextColor(hdc, RGB(236, 236, 241));
+        SetBkColor(hdc, RGB(34, 34, 46));
+        return reinterpret_cast<LRESULT>(g_brOmni);
+    }
+    if (msg == WM_LBUTTONDOWN) {
+        int x = GET_X_LPARAM(lp);
+        wchar_t buf[256] = {};
+        if (g_editFind) GetWindowTextW(g_editFind, buf, 256);
+        if (x >= 214 && x < 242) RunFindInPage(buf, true);
+        else if (x >= 242 && x < 270) RunFindInPage(buf, false);
+        else if (x >= 270) ShowWindow(hwnd, SW_HIDE);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ToggleFindBar() {
+    if (!g_hwndFind) {
+        static bool reg = false;
+        if (!reg) {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = FindWndProc;
+            wc.hInstance = g_hInst;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.lpszClassName = L"VortexFindWndClass";
+            RegisterClassExW(&wc);
+            reg = true;
+        }
+        g_hwndFind = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"VortexFindWndClass", L"",
+                                     WS_POPUP, 0, 0, 304, 36, g_hwnd, nullptr, g_hInst, nullptr);
+        if (g_hwndFind) {
+            DWORD c = DWMWCP_ROUND;
+            DwmSetWindowAttribute(g_hwndFind, DWMWA_WINDOW_CORNER_PREFERENCE, &c, sizeof(c));
+            g_editFind = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                         10, 7, 198, 22, g_hwndFind, nullptr, g_hInst, nullptr);
+            SendMessageW(g_editFind, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontOmni), TRUE);
+            g_origFindProc = reinterpret_cast<WNDPROC>(
+                SetWindowLongPtrW(g_editFind, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(FindEditSubProc)));
+        }
+    }
+    if (!g_hwndFind) return;
+    if (IsWindowVisible(g_hwndFind)) {
+        ShowWindow(g_hwndFind, SW_HIDE);
+    } else {
+        RECT wr{};
+        GetWindowRect(g_hwnd, &wr);
+        int fx = wr.right - 324;
+        int fy = wr.top + H_TOP + 10;
+        SetWindowPos(g_hwndFind, HWND_TOPMOST, fx, fy, 304, 36, SWP_SHOWWINDOW);
+        if (g_editFind) {
+            SetFocus(g_editFind);
+            SendMessageW(g_editFind, EM_SETSEL, 0, -1);
+        }
+    }
+}
+
+static void HideSuggestions() {
+    if (g_hwndSuggest && IsWindowVisible(g_hwndSuggest)) ShowWindow(g_hwndSuggest, SW_HIDE);
+}
+
+static LRESULT CALLBACK SuggestWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        Gdiplus::Graphics g(hdc);
+        Gdiplus::SolidBrush bg(Gdiplus::Color(255, 22, 22, 32));
+        g.FillRectangle(&bg, 0, 0, rc.right, rc.bottom);
+        Gdiplus::Pen border(Gdiplus::Color(90, 139, 92, 246), 1.0f);
+        g.DrawRectangle(&border, 0, 0, rc.right - 1, rc.bottom - 1);
+        Gdiplus::Font fT(L"Segoe UI", 9.0f, Gdiplus::FontStyleBold);
+        Gdiplus::Font fU(L"Segoe UI", 8.0f, Gdiplus::FontStyleRegular);
+        Gdiplus::SolidBrush brT(COL_TEXT);
+        Gdiplus::SolidBrush brM(COL_MUTED);
+        Gdiplus::StringFormat sf;
+        sf.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+        sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+        for (size_t i = 0; i < g_suggestUrls.size(); ++i) {
+            float y = static_cast<float>(i * 34 + 4);
+            g.DrawString(g_suggestTitles[i].c_str(), -1, &fT, Gdiplus::RectF(12, y, static_cast<float>(rc.right - 24), 16), &sf, &brT);
+            g.DrawString(g_suggestUrls[i].c_str(), -1, &fU, Gdiplus::RectF(12, y + 15, static_cast<float>(rc.right - 24), 14), &sf, &brM);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_LBUTTONDOWN) {
+        int idx = GET_Y_LPARAM(lp) / 34;
+        if (idx >= 0 && idx < static_cast<int>(g_suggestUrls.size())) {
+            std::wstring url = g_suggestUrls[static_cast<size_t>(idx)];
+            HideSuggestions();
+            NavigateTab(ActiveTab(), url);
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void UpdateSuggestions() {
+    if (!g_editOmni || g_internalOmniUpdate) return;
+    wchar_t buf[512] = {};
+    GetWindowTextW(g_editOmni, buf, 512);
+    std::wstring q = ToLowerAsciiW(buf);
+    if (q.size() < 2 || q.rfind(L"vortex://", 0) == 0) {
+        HideSuggestions();
+        return;
+    }
+    g_suggestUrls.clear();
+    g_suggestTitles.clear();
+    auto pushUnique = [&](const std::wstring& title, const std::wstring& url) {
+        if (g_suggestUrls.size() >= 6) return;
+        for (const auto& u : g_suggestUrls) if (u == url) return;
+        g_suggestTitles.push_back(title.empty() ? url : title);
+        g_suggestUrls.push_back(url);
+    };
+    for (const auto& b : g_bookmarks) {
+        if (ToLowerAsciiW(b.title).find(q) != std::wstring::npos || ToLowerAsciiW(b.url).find(q) != std::wstring::npos)
+            pushUnique(L"★ " + b.title, b.url);
+    }
+    for (const auto& h : g_history) {
+        if (ToLowerAsciiW(h.title).find(q) != std::wstring::npos || ToLowerAsciiW(h.url).find(q) != std::wstring::npos)
+            pushUnique(h.title, h.url);
+    }
+    if (g_suggestUrls.empty()) {
+        HideSuggestions();
+        return;
+    }
+    if (!g_hwndSuggest) {
+        static bool reg = false;
+        if (!reg) {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = SuggestWndProc;
+            wc.hInstance = g_hInst;
+            wc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+            wc.lpszClassName = L"VortexSuggestWndClass";
+            RegisterClassExW(&wc);
+            reg = true;
+        }
+        g_hwndSuggest = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                                        L"VortexSuggestWndClass", L"", WS_POPUP, 0, 0, 400, 100,
+                                        g_hwnd, nullptr, g_hInst, nullptr);
+    }
+    if (g_hwndSuggest) {
+        RECT oe{};
+        GetWindowRect(g_editOmni, &oe);
+        int sh = static_cast<int>(g_suggestUrls.size()) * 34 + 6;
+        SetWindowPos(g_hwndSuggest, HWND_TOPMOST, oe.left - 12, oe.bottom + 8, (oe.right - oe.left) + 24, sh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(g_hwndSuggest, nullptr, FALSE);
+    }
+}
+
 static void OpenHotkeysWindow();
 static void OpenSettingsWindow();
 static void RenderSettingsWindowPage(const std::wstring& vortexUrl);
@@ -710,13 +1107,30 @@ static void HandleInternalNavigation(Tab* tab, const std::wstring& u, bool isSet
         refresh();
     } else if (u == L"vortex://hotkeys") {
         OpenHotkeysWindow();
+    } else if (u == L"vortex://export") {
+        ExportSettingsBundleDialog();
+    } else if (u == L"vortex://import") {
+        ImportSettingsBundleDialog();
+        refresh();
+    } else if (u == L"vortex://checkupdate") {
+        TriggerManualUpdateCheck();
+    } else if (u == L"vortex://incognito") {
+        CreateTab(L"vortex://home", true, true);
     } else if (u == L"vortex://clearbg") {
         g_settings.bgImagePath.clear();
         g_storage.SaveSettings(g_settings);
         refresh();
-    } else if (u == L"vortex://sidebar" || u == L"vortex://zapret") {
+    } else if (u == L"vortex://sidebar" || u == L"vortex://zapret" || u == L"vortex://downloads") {
         if (isSettingsWin) RenderSettingsWindowPage(u);
         else if (tab) RenderInternalPage(tab, u);
+    } else if (u.rfind(L"vortex://dlopen?", 0) == 0) {
+        int idx = _wtoi(GetQueryParam(u.substr(16), L"i").c_str());
+        if (idx >= 0 && idx < static_cast<int>(g_downloads.size())) {
+            std::wstring p = g_downloads[static_cast<size_t>(idx)].filePath;
+            size_t sl = p.find_last_of(L"\\/");
+            std::wstring dir = (sl != std::wstring::npos) ? p.substr(0, sl) : p;
+            ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOW);
+        }
     } else if (u.rfind(L"vortex://sb", 0) == 0) {
         if (u.rfind(L"vortex://sbadd?", 0) == 0) {
             std::wstring q = u.substr(15);
@@ -759,7 +1173,9 @@ static void HandleInternalNavigation(Tab* tab, const std::wstring& u, bool isSet
         else if (tab) RenderInternalPage(tab, L"vortex://sidebar");
     } else if (u.rfind(L"vortex://zapret?", 0) == 0) {
         std::wstring q = u.substr(16);
-        if (q == L"action=auto") {
+        if (q == L"action=pickdir") {
+            PickZapretFolder();
+        } else if (q == L"action=auto") {
             if (!g_zapret.found) { g_zapret.dir = FindZapretDir(g_settings.zapretPath); g_zapret.found = !g_zapret.dir.empty(); }
             if (g_zapret.found && LaunchZapretAutoPick(g_storage.Dir(), g_zapret.dir, g_settings.zapretPreset)) {
                 g_zapret.checking = true;
@@ -801,6 +1217,9 @@ static void RenderSettingsWindowPage(const std::wstring& vortexUrl) {
         slug = L"zapret";
         ParseZapretResult(g_storage.Dir(), g_zapret);
         html = BuildZapretPageHtml(g_zapret, ListZapretPresets(g_zapret.dir), &g_settings);
+    } else if (vortexUrl == L"vortex://downloads") {
+        slug = L"downloads";
+        html = BuildDownloadsPageHtml(g_downloads, &g_settings);
     } else {
         html = BuildSettingsPageHtml(g_settings, g_blockedCount, g_gameMode);
     }
@@ -1157,6 +1576,9 @@ static void RenderInternalPage(Tab* tab, const std::wstring& vortexUrl) {
     } else if (vortexUrl == L"vortex://sidebar") {
         tab->title = L"Панель сайтов";
         html = BuildSidebarPageHtml(g_sidebar, &g_settings);
+    } else if (vortexUrl == L"vortex://downloads") {
+        tab->title = L"Загрузки";
+        html = BuildDownloadsPageHtml(g_downloads, &g_settings);
     } else {
         tab->title = L"Новая вкладка";
         html = BuildHomePageHtml(g_settings, g_blockedCount, g_tabs.size(), CountSleepingTabs(), GetProcessRamMb());
@@ -1172,6 +1594,7 @@ static void RenderInternalPage(Tab* tab, const std::wstring& vortexUrl) {
     else if (vortexUrl == L"vortex://settings") slug = L"settings";
     else if (vortexUrl == L"vortex://zapret") slug = L"zapret";
     else if (vortexUrl == L"vortex://sidebar") slug = L"sidebar";
+    else if (vortexUrl == L"vortex://downloads") slug = L"downloads";
     std::wstring htmlPath = rtDir + L"\\page_" + slug + L".html";
     if (WriteUtf8File(htmlPath, html)) {
         std::wstring fUrl = L"file:///";
@@ -1257,142 +1680,46 @@ static void ConfigureTabWebView(Tab* tab) {
     tab->webview->add_WebResourceRequested(reqHandler, &tok);
     reqHandler->Release();
 
-    // NavigationStarting: intercept vortex:// links
+    // NavigationStarting: intercept vortex:// links via shared handler
     auto* navStart = new EventHandler2<ICoreWebView2NavigationStartingEventHandler,
                                        ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs*>(
-        [tabId](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+        [tabId](ICoreWebView2* sender, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+            Tab* found = nullptr;
+            for (const auto& t : g_tabs) {
+                if (t->id == tabId && t->webview == sender) { found = t.get(); break; }
+            }
+            if (!found || !args) return S_OK;
             LPWSTR uri = nullptr;
-            if (args && SUCCEEDED(args->get_Uri(&uri)) && uri) {
+            if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
                 std::wstring u(uri);
                 CoTaskMemFree(uri);
                 if (u.rfind(L"vortex://", 0) == 0) {
                     args->put_Cancel(TRUE);
-                    if (u.rfind(L"vortex://set?", 0) == 0) {
-                        ApplySettingCommand(u);
-                        for (const auto& t : g_tabs) {
-                            if (t->id == tabId) {
-                                RenderInternalPage(t.get(), L"vortex://settings");
-                                break;
-                            }
-                        }
-                    } else if (u == L"vortex://pickbg") {
-                        PickBackgroundPhoto();
-                        for (const auto& t : g_tabs) {
-                            if (t->id == tabId) {
-                                RenderInternalPage(t.get(), L"vortex://settings");
-                                break;
-                            }
-                        }
-                    } else if (u == L"vortex://hotkeys") {
-                        OpenHotkeysWindow();
-                    } else if (u == L"vortex://clearbg") {
-                        g_settings.bgImagePath.clear();
-                        g_storage.SaveSettings(g_settings);
-                        for (const auto& t : g_tabs) {
-                            if (t->id == tabId) {
-                                RenderInternalPage(t.get(), L"vortex://settings");
-                                break;
-                            }
-                        }
-                    } else if (u.rfind(L"vortex://sbadd?", 0) == 0) {
-                        std::wstring q = u.substr(15);
-                        std::wstring lb = GetQueryParam(q, L"label");
-                        std::wstring tt = GetQueryParam(q, L"title");
-                        std::wstring ur = GetQueryParam(q, L"url");
-                        if (!tt.empty() && !ur.empty()) {
-                            if (lb.empty()) lb = tt.substr(0, std::min<size_t>(2, tt.size()));
-                            g_sidebar.push_back({lb, tt, ResolveOmniboxInput(ur, g_settings.useYandexSearch)});
-                            g_storage.SaveSidebar(g_sidebar);
-                            RedrawChrome();
-                        }
-                        for (const auto& t : g_tabs) if (t->id == tabId) { RenderInternalPage(t.get(), L"vortex://sidebar"); break; }
-                    } else if (u.rfind(L"vortex://sbdel?", 0) == 0) {
-                        int idx = _wtoi(GetQueryParam(u.substr(15), L"i").c_str());
-                        if (idx >= 0 && idx < static_cast<int>(g_sidebar.size())) {
-                            g_sidebar.erase(g_sidebar.begin() + idx);
-                            g_storage.SaveSidebar(g_sidebar);
-                            RedrawChrome();
-                        }
-                        for (const auto& t : g_tabs) if (t->id == tabId) { RenderInternalPage(t.get(), L"vortex://sidebar"); break; }
-                    } else if (u.rfind(L"vortex://sbup?", 0) == 0) {
-                        int idx = _wtoi(GetQueryParam(u.substr(14), L"i").c_str());
-                        if (idx > 0 && idx < static_cast<int>(g_sidebar.size())) {
-                            std::swap(g_sidebar[static_cast<size_t>(idx)], g_sidebar[static_cast<size_t>(idx - 1)]);
-                            g_storage.SaveSidebar(g_sidebar);
-                            RedrawChrome();
-                        }
-                        for (const auto& t : g_tabs) if (t->id == tabId) { RenderInternalPage(t.get(), L"vortex://sidebar"); break; }
-                    } else if (u.rfind(L"vortex://sbdown?", 0) == 0) {
-                        int idx = _wtoi(GetQueryParam(u.substr(16), L"i").c_str());
-                        if (idx >= 0 && idx + 1 < static_cast<int>(g_sidebar.size())) {
-                            std::swap(g_sidebar[static_cast<size_t>(idx)], g_sidebar[static_cast<size_t>(idx + 1)]);
-                            g_storage.SaveSidebar(g_sidebar);
-                            RedrawChrome();
-                        }
-                        for (const auto& t : g_tabs) if (t->id == tabId) { RenderInternalPage(t.get(), L"vortex://sidebar"); break; }
-                    } else if (u == L"vortex://sbreset") {
-                        g_sidebar = DefaultSidebarItems();
-                        g_storage.SaveSidebar(g_sidebar);
-                        RedrawChrome();
-                        for (const auto& t : g_tabs) if (t->id == tabId) { RenderInternalPage(t.get(), L"vortex://sidebar"); break; }
-                    } else if (u.rfind(L"vortex://zapret?", 0) == 0) {
-                        std::wstring q = u.substr(16);
-                        if (q == L"action=auto") {
-                            if (!g_zapret.found) { g_zapret.dir = FindZapretDir(g_settings.zapretPath); g_zapret.found = !g_zapret.dir.empty(); }
-                            if (g_zapret.found && LaunchZapretAutoPick(g_storage.Dir(), g_zapret.dir, g_settings.zapretPreset)) {
-                                g_zapret.checking = true;
-                                g_zapret.summary = L"Подбор лучшего пресета (YT + Discord)...";
-                            }
-                        } else if (q == L"action=stop") {
-                            StopZapretElevated(g_storage.Dir());
-                            g_zapret.running = false;
-                            g_zapret.checking = false;
-                            g_zapret.summary = L"Остановлен";
-                        } else if (q.rfind(L"preset=", 0) == 0) {
-                            std::wstring enc = q.substr(7);
-                            std::string utf8;
-                            for (size_t i = 0; i < enc.size(); ++i) {
-                                if (enc[i] == L'+' ) { utf8.push_back(' '); }
-                                else if (enc[i] == L'%' && i + 2 < enc.size()) {
-                                    unsigned int val = 0;
-                                    swscanf_s(enc.substr(i + 1, 2).c_str(), L"%02x", &val);
-                                    utf8.push_back(static_cast<char>(val));
-                                    i += 2;
-                                } else {
-                                    utf8.push_back(static_cast<char>(enc[i]));
-                                }
-                            }
-                            std::wstring pname = Utf8ToWide(utf8);
-                            if (!g_zapret.found) { g_zapret.dir = FindZapretDir(g_settings.zapretPath); g_zapret.found = !g_zapret.dir.empty(); }
-                            if (g_zapret.found && LaunchZapretPreset(g_storage.Dir(), g_zapret.dir, pname)) {
-                                g_settings.zapretPreset = pname;
-                                g_storage.SaveSettings(g_settings);
-                                g_zapret.activePreset = pname;
-                                g_zapret.checking = true;
-                                g_zapret.summary = L"Запускаем " + pname + L"...";
-                            }
-                        }
-                        RedrawChrome();
-                        for (const auto& t : g_tabs) {
-                            if (t->id == tabId) {
-                                RenderInternalPage(t.get(), L"vortex://zapret");
-                                break;
-                            }
-                        }
-                    } else {
-                        for (const auto& t : g_tabs) {
-                            if (t->id == tabId) {
-                                RenderInternalPage(t.get(), u);
-                                break;
-                            }
-                        }
-                    }
+                    HandleInternalNavigation(found, u, false);
+                    return S_OK;
                 }
             }
+            found->navigating = SUCCEEDED(args->get_NavigationId(&found->navigationId));
             return S_OK;
         });
     tab->webview->add_NavigationStarting(navStart, &tok);
     navStart->Release();
+
+    auto* navComplete = new EventHandler2<ICoreWebView2NavigationCompletedEventHandler,
+                                          ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*>(
+        [tabId](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+            UINT64 id = 0;
+            if (!args || FAILED(args->get_NavigationId(&id))) return S_OK;
+            for (const auto& t : g_tabs) {
+                if (t->id == tabId && t->webview == sender && t->navigationId == id) {
+                    t->navigating = false;
+                    break;
+                }
+            }
+            return S_OK;
+        });
+    tab->webview->add_NavigationCompleted(navComplete, &tok);
+    navComplete->Release();
 
     // SourceChanged
     auto* srcChanged = new EventHandler2<ICoreWebView2SourceChangedEventHandler,
@@ -1408,7 +1735,8 @@ static void ConfigureTabWebView(Tab* tab) {
                     if (t->id == tabId) {
                         t->isInternal = false;
                         t->url = u;
-                        SaveSessionNow();
+                        ApplyTabZoom(t.get());
+                        if (!t->incognito) SaveSessionNow();
                         if (t.get() == ActiveTab()) RefreshOmniFromActive();
                         break;
                     }
@@ -1431,7 +1759,7 @@ static void ConfigureTabWebView(Tab* tab) {
                     if (t->id == tabId) {
                         if (!tt.empty()) t->title = tt;
                         if (t.get() == ActiveTab()) UpdateWindowTitle();
-                        if (!t->isInternal) RecordHistory(t->title, t->url);
+                        if (!t->isInternal && !t->incognito) RecordHistory(t->title, t->url);
                         RedrawChrome();
                         break;
                     }
@@ -1478,7 +1806,78 @@ static void ConfigureTabWebView(Tab* tab) {
     tab->webview->add_NewWindowRequested(newWin, &tok);
     newWin->Release();
 
+    // Downloads Manager tracking (ICoreWebView2_4)
+    ICoreWebView2_4* wv4 = nullptr;
+    if (SUCCEEDED(tab->webview->QueryInterface(__uuidof(ICoreWebView2_4), reinterpret_cast<void**>(&wv4))) && wv4) {
+        auto* dlHandler = new EventHandler2<ICoreWebView2DownloadStartingEventHandler,
+                                            ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs*>(
+            [](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT {
+                if (!args) return S_OK;
+                ICoreWebView2DownloadOperation* op = nullptr;
+                if (SUCCEEDED(args->get_DownloadOperation(&op)) && op) {
+                    LPWSTR pathW = nullptr;
+                    std::wstring fullPath;
+                    if (SUCCEEDED(args->get_ResultFilePath(&pathW)) && pathW) {
+                        fullPath = pathW;
+                        CoTaskMemFree(pathW);
+                    }
+                    std::wstring fname = fullPath;
+                    size_t sl = fullPath.find_last_of(L"\\/");
+                    if (sl != std::wstring::npos) fname = fullPath.substr(sl + 1);
+                    INT64 total = 0;
+                    op->get_TotalBytesToReceive(&total);
+                    size_t idx = g_downloads.size();
+                    DownloadItem di;
+                    di.id = static_cast<int>(idx + 1);
+                    di.fileName = fname.empty() ? L"file" : fname;
+                    di.filePath = fullPath;
+                    di.total = total;
+                    di.state = 0;
+                    di.timeStr = NowTimeStr();
+                    g_downloads.push_back(std::move(di));
+
+                    EventRegistrationToken tk{};
+                    auto* brHandler = new EventHandler2<ICoreWebView2BytesReceivedChangedEventHandler,
+                                                        ICoreWebView2DownloadOperation*, IUnknown*>(
+                        [idx](ICoreWebView2DownloadOperation* dop, IUnknown*) -> HRESULT {
+                            if (idx < g_downloads.size() && dop) {
+                                INT64 rec = 0, tot = 0;
+                                dop->get_BytesReceived(&rec);
+                                dop->get_TotalBytesToReceive(&tot);
+                                g_downloads[idx].received = rec;
+                                if (tot > 0) g_downloads[idx].total = tot;
+                            }
+                            return S_OK;
+                        });
+                    op->add_BytesReceivedChanged(brHandler, &tk);
+                    brHandler->Release();
+
+                    auto* stHandler = new EventHandler2<ICoreWebView2StateChangedEventHandler,
+                                                        ICoreWebView2DownloadOperation*, IUnknown*>(
+                        [idx](ICoreWebView2DownloadOperation* dop, IUnknown*) -> HRESULT {
+                            if (idx < g_downloads.size() && dop) {
+                                COREWEBVIEW2_DOWNLOAD_STATE st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                                dop->get_State(&st);
+                                if (st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED) g_downloads[idx].state = 2;
+                                else if (st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) g_downloads[idx].state = 1;
+                                Tab* act = ActiveTab();
+                                if (act && act->url == L"vortex://downloads") RenderInternalPage(act, L"vortex://downloads");
+                            }
+                            return S_OK;
+                        });
+                    op->add_StateChanged(stHandler, &tk);
+                    stHandler->Release();
+                    op->Release();
+                }
+                return S_OK;
+            });
+        wv4->add_DownloadStarting(dlHandler, &tok);
+        dlHandler->Release();
+        wv4->Release();
+    }
+
     tab->ready = true;
+    ApplyTabMute(tab, tab->muted);
     ApplyMemoryTarget(tab, g_gameMode);
     UpdateWebViewBounds();
     NavigateTab(tab, tab->pendingUrl);
@@ -1510,16 +1909,33 @@ static void EnsureControllerForTab(Tab* tab) {
             ConfigureTabWebView(found);
             return S_OK;
         });
+
+    if (tab->incognito) {
+        ICoreWebView2Environment10* env10 = nullptr;
+        if (SUCCEEDED(g_env->QueryInterface(__uuidof(ICoreWebView2Environment10), reinterpret_cast<void**>(&env10))) && env10) {
+            ICoreWebView2ControllerOptions* opts = nullptr;
+            if (SUCCEEDED(env10->CreateCoreWebView2ControllerOptions(&opts)) && opts) {
+                opts->put_IsInPrivateModeEnabled(TRUE);
+                env10->CreateCoreWebView2ControllerWithOptions(g_hwnd, opts, handler);
+                opts->Release();
+                env10->Release();
+                handler->Release();
+                return;
+            }
+            env10->Release();
+        }
+    }
     g_env->CreateCoreWebView2Controller(g_hwnd, handler);
     handler->Release();
 }
 
-static void CreateTab(const std::wstring& url, bool switchTo) {
+static void CreateTab(const std::wstring& url, bool switchTo, bool incognito) {
     auto tab = std::make_unique<Tab>();
     tab->id = g_nextTabId++;
+    tab->incognito = incognito;
     tab->pendingUrl = url.empty() ? L"vortex://home" : url;
     tab->url = tab->pendingUrl;
-    tab->title = (tab->pendingUrl == L"vortex://home") ? L"Новая вкладка" : tab->pendingUrl;
+    tab->title = incognito ? L"Инкогнито" : ((tab->pendingUrl == L"vortex://home") ? L"Новая вкладка" : tab->pendingUrl);
     tab->isInternal = (tab->pendingUrl.rfind(L"vortex://", 0) == 0);
     g_tabs.push_back(std::move(tab));
     int newIdx = static_cast<int>(g_tabs.size()) - 1;
@@ -1535,6 +1951,19 @@ static void CreateTab(const std::wstring& url, bool switchTo) {
 
 static void ActivateTab(int idx) {
     if (idx < 0 || idx >= static_cast<int>(g_tabs.size())) return;
+    if (Tab* previous = ActiveTab()) previous->lastActive = std::chrono::steady_clock::now();
+    if (g_splitMode && idx == g_splitIdx) {
+        if (g_tabs.size() < 2) {
+            g_splitMode = false;
+            g_splitIdx = -1;
+        } else {
+            // Selecting the secondary pane swaps the two visible tabs.
+            g_splitIdx = g_activeIdx != idx && ActiveTab() ? g_activeIdx : (idx == 0 ? 1 : 0);
+            Tab* other = g_tabs[static_cast<size_t>(g_splitIdx)].get();
+            if (!other->controller) { other->sleeping = false; EnsureControllerForTab(other); }
+            ResumeTab(other);
+        }
+    }
     g_activeIdx = idx;
     Tab* t = g_tabs[static_cast<size_t>(idx)].get();
     if (!t->controller) {
@@ -1555,8 +1984,10 @@ static void CloseTab(int idx) {
         return;
     }
     // Save to closed-tabs stack for Ctrl+Shift+T restore
-    g_closedTabs.push_back({g_tabs[static_cast<size_t>(idx)]->title, g_tabs[static_cast<size_t>(idx)]->url});
-    if (g_closedTabs.size() > 25) g_closedTabs.erase(g_closedTabs.begin());
+    if (!g_tabs[static_cast<size_t>(idx)]->incognito) {
+        g_closedTabs.push_back({g_tabs[static_cast<size_t>(idx)]->title, g_tabs[static_cast<size_t>(idx)]->url});
+        if (g_closedTabs.size() > 25) g_closedTabs.erase(g_closedTabs.begin());
+    }
     g_tabs.erase(g_tabs.begin() + idx);
     if (g_splitIdx == idx) {
         g_splitIdx = -1;
@@ -1735,13 +2166,13 @@ static void UpdateWebViewBounds() {
             t->controller->put_IsVisible(TRUE);
             t->controller->NotifyParentWindowPositionChanged();
         } else if (t.get() == act && spl) {
-            int mid = left + (right - left) / 2 - 2;
+            int mid = left + static_cast<int>((right - left) * g_splitRatio) - 3;
             RECT b{left, top, mid, bottom};
             t->controller->put_Bounds(b);
             t->controller->put_IsVisible(TRUE);
             t->controller->NotifyParentWindowPositionChanged();
         } else if (t.get() == spl) {
-            int mid = left + (right - left) / 2 + 2;
+            int mid = left + static_cast<int>((right - left) * g_splitRatio) + 3;
             RECT b{mid, top, right, bottom};
             t->controller->put_Bounds(b);
             t->controller->put_IsVisible(TRUE);
@@ -1981,13 +2412,21 @@ static void PaintWindow(HDC hdc) {
                 if (isTab) {
                     size_t ti = static_cast<size_t>(b.id - BTN_TAB_BASE);
                     if (ti < g_tabs.size()) {
-                        DrawTabBadge(g, b.rc, g_tabs[ti]->url);
+                        DrawFaviconOrBadge(g, b.rc, g_tabs[ti]->url, g_storage.Dir(), g_hwnd, g_tabs[ti]->incognito);
+                        if (g_tabs[ti]->pinned) {
+                            Gdiplus::SolidBrush pinBr(COL_ACCENT2);
+                            g.FillEllipse(&pinBr, static_cast<float>(b.rc.left + 3), static_cast<float>(b.rc.top + 3), 5.0f, 5.0f);
+                        }
+                        if (g_tabs[ti]->muted) {
+                            Gdiplus::SolidBrush muteBr(COL_DANGER);
+                            g.FillEllipse(&muteBr, static_cast<float>(b.rc.right - 29), static_cast<float>(b.rc.top + 4), 5.0f, 5.0f);
+                        }
                     }
                 } else if (b.id >= BTN_SB_BASE && b.id < BTN_TAB_BASE) {
                     size_t si = static_cast<size_t>(b.id - BTN_SB_BASE);
                     if (si < g_sidebar.size()) {
                         RECT iconRc{b.rc.left + 1, b.rc.top, b.rc.right, b.rc.bottom};
-                        DrawTabBadge(g, iconRc, g_sidebar[si].url);
+                        DrawFaviconOrBadge(g, iconRc, g_sidebar[si].url, g_storage.Dir(), g_hwnd, false);
                         continue;
                     }
                 }
@@ -2163,9 +2602,14 @@ static void HandleButtonClick(int id) {
 
 static LRESULT CALLBACK OmniSubProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+        HideSuggestions();
         wchar_t buf[2048] = {};
         GetWindowTextW(hwnd, buf, 2048);
         NavigateTab(ActiveTab(), buf);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        HideSuggestions();
         return 0;
     }
     if (msg == WM_CHAR && wp == VK_RETURN) return 0;
@@ -2195,8 +2639,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                           WS_CHILD | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | ES_WANTRETURN,
                                           0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_NOTES_EDIT)), g_hInst, nullptr);
             SendMessageW(g_editNotes, WM_SETFONT, reinterpret_cast<WPARAM>(g_fontNotes), TRUE);
+            SendMessageW(g_editNotes, EM_SETLIMITTEXT, Storage::MaxNoteChars, 0);
 
-            SetTimer(hwnd, TIMER_MEM_CHECK, 30000, nullptr);
+            SetTimer(hwnd, TIMER_MEM_CHECK, 1000, nullptr);
             SetTimer(hwnd, TIMER_NOTES_SAVE, 2500, nullptr);
             SetTimer(hwnd, TIMER_ZAPRET_POLL, 2000, nullptr);
             return 0;
@@ -2204,6 +2649,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND: {
             if (LOWORD(wp) == IDC_NOTES_EDIT && HIWORD(wp) == EN_CHANGE) {
                 g_notesDirty = true;
+            } else if (LOWORD(wp) == IDC_OMNIBOX) {
+                if (HIWORD(wp) == EN_CHANGE) UpdateSuggestions();
+                else if (HIWORD(wp) == EN_KILLFOCUS) HideSuggestions();
             }
             return 0;
         }
@@ -2242,6 +2690,40 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             int x = GET_X_LPARAM(lp);
             int y = GET_Y_LPARAM(lp);
+            if (g_dragSplit && g_splitMode) {
+                RECT cr{};
+                GetClientRect(hwnd, &cr);
+                int left = g_fullscreen ? 0 : W_SIDEBAR;
+                int right = cr.right - ((g_notesOpen && !g_fullscreen) ? W_NOTES : 0);
+                if (right - left > 120) {
+                    g_splitRatio = std::clamp(static_cast<float>(x - left) / static_cast<float>(right - left), 0.20f, 0.80f);
+                    UpdateWebViewBounds();
+                }
+                return 0;
+            }
+            if (g_dragTabIdx >= 0 && g_dragTabIdx < static_cast<int>(g_tabs.size())) {
+                if (std::abs(x - g_dragStartX) > 6) g_dragMoved = true;
+                if (g_dragMoved) {
+                    for (const auto& b : g_buttons) {
+                        if (b.id >= BTN_TAB_BASE && b.id < BTN_TAB_CLOSE_BASE) {
+                            int ti = b.id - BTN_TAB_BASE;
+                            if (ti != g_dragTabIdx && x >= b.rc.left && x <= b.rc.right) {
+                                std::swap(g_tabs[static_cast<size_t>(g_dragTabIdx)], g_tabs[static_cast<size_t>(ti)]);
+                                if (g_activeIdx == g_dragTabIdx) g_activeIdx = ti;
+                                else if (g_activeIdx == ti) g_activeIdx = g_dragTabIdx;
+                                if (g_splitIdx == g_dragTabIdx) g_splitIdx = ti;
+                                else if (g_splitIdx == ti) g_splitIdx = g_dragTabIdx;
+                                g_dragTabIdx = ti;
+                                g_dragStartX = x;
+                                SaveSessionNow();
+                                RedrawChrome();
+                                break;
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
             int hid = HitTestButton(x, y);
             if (hid != g_hoverId) {
                 g_hoverId = hid;
@@ -2265,11 +2747,51 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_LBUTTONDOWN: {
             HideTooltipCard();
+            HideSuggestions();
+            int x = GET_X_LPARAM(lp);
+            int y = GET_Y_LPARAM(lp);
+            // Draggable split divider hit test
+            if (g_splitMode && SplitTab() && y >= H_TOP) {
+                RECT cr{};
+                GetClientRect(hwnd, &cr);
+                int left = g_fullscreen ? 0 : W_SIDEBAR;
+                int right = cr.right - ((g_notesOpen && !g_fullscreen) ? W_NOTES : 0);
+                int mid = left + static_cast<int>((right - left) * g_splitRatio);
+                if (std::abs(x - mid) <= 8) {
+                    g_dragSplit = true;
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
+            int hid = HitTestButton(x, y);
+            if (hid >= BTN_TAB_BASE && hid < BTN_TAB_CLOSE_BASE) {
+                g_dragTabIdx = hid - BTN_TAB_BASE;
+                g_dragStartX = x;
+                g_dragMoved = false;
+                SetCapture(hwnd);
+                ActivateTab(g_dragTabIdx);
+                return 0;
+            }
+            if (hid != -1) {
+                HandleButtonClick(hid);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (g_dragSplit || g_dragTabIdx >= 0) {
+                g_dragSplit = false;
+                g_dragTabIdx = -1;
+                g_dragMoved = false;
+                ReleaseCapture();
+            }
+            return 0;
+        }
+        case WM_MBUTTONUP: {
             int x = GET_X_LPARAM(lp);
             int y = GET_Y_LPARAM(lp);
             int hid = HitTestButton(x, y);
-            if (hid != -1) {
-                HandleButtonClick(hid);
+            if (hid >= BTN_TAB_BASE && hid < BTN_TAB_CLOSE_BASE) {
+                CloseTab(hid - BTN_TAB_BASE);
             }
             return 0;
         }
@@ -2313,20 +2835,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_TIMER: {
             if (wp == TIMER_MEM_CHECK && g_settings.memorySaverEnabled) {
-                auto now = std::chrono::steady_clock::now();
-                for (const auto& t : g_tabs) {
-                    if (t.get() == ActiveTab() || t.get() == SplitTab() || t->sleeping || t->isInternal) continue;
-                    auto mins = std::chrono::duration_cast<std::chrono::minutes>(now - t->lastActive).count();
-                    if (mins >= g_settings.sleepAfterMinutes) {
-                        SuspendTab(t.get());
-                    }
-                }
+                ReclaimBackgroundMemory();
             } else if (wp == TIMER_NOTES_SAVE && g_notesDirty && g_editNotes) {
                 int len = GetWindowTextLengthW(g_editNotes);
                 std::wstring buf(static_cast<size_t>(len), L'\0');
                 if (len > 0) GetWindowTextW(g_editNotes, &buf[0], len + 1);
-                g_storage.SaveNotes(buf);
-                g_notesDirty = false;
+                g_notesDirty = !g_storage.SaveNotes(buf);
+                if (g_notesDirty) ShowStatus(L"Не удалось сохранить заметки");
             } else if (wp == TIMER_STATUS_REFRESH) {
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (wp == TIMER_TOOLTIP) {
@@ -2375,13 +2890,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             delete info;
             return 0;
         }
+        case WM_APP_NO_UPDATE: {
+            MessageBoxW(hwnd, (L"У вас установлена последняя версия Vortex Browser (" + std::wstring(VORTEX_VERSION) + L").").c_str(),
+                        L"Vortex Browser — Обновление", MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+        case WM_APP_FAVICON_READY: {
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         case WM_CLOSE: {
             SaveSessionNow();
             if (g_notesDirty && g_editNotes) {
                 int len = GetWindowTextLengthW(g_editNotes);
                 std::wstring buf(static_cast<size_t>(len), L'\0');
                 if (len > 0) GetWindowTextW(g_editNotes, &buf[0], len + 1);
-                g_storage.SaveNotes(buf);
+                if (!g_storage.SaveNotes(buf) && MessageBoxW(hwnd,
+                    L"Не удалось сохранить заметки. Закрыть браузер без сохранения?",
+                    L"Vortex", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return 0;
             }
             DestroyWindow(hwnd);
             return 0;
@@ -2414,6 +2940,11 @@ static bool HandleShortcut(const MSG& msg) {
 
     if (alt && k == VK_LEFT) { HandleButtonClick(BTN_BACK); return true; }
     if (alt && k == VK_RIGHT) { HandleButtonClick(BTN_FWD); return true; }
+    if (ctrl && !shift && !alt && k == 'F') { ToggleFindBar(); return true; }
+    if (ctrl && shift && !alt && k == 'N') { CreateTab(L"vortex://home", true, true); return true; }
+    if (ctrl && !alt && (k == VK_OEM_PLUS || k == VK_ADD)) { ChangeActiveZoom(0.10, false); return true; }
+    if (ctrl && !alt && (k == VK_OEM_MINUS || k == VK_SUBTRACT)) { ChangeActiveZoom(-0.10, false); return true; }
+    if (ctrl && !alt && (k == '0' || k == VK_NUMPAD0)) { ChangeActiveZoom(0.0, true); return true; }
 
     for (const auto& hb : g_hotkeys) {
         if (!MatchesHotkey(hb, ctrl, shift, alt, k)) continue;
@@ -2556,8 +3087,15 @@ static void RunSelfTestAndExit(int& outCode) {
     check(ResolveOmniboxInput(L"котики тест", false).rfind(L"https://www.google.com/search?q=", 0) == 0, "omni_search_google");
 
     // Storage round-trip in temp dir
-    std::wstring tmpDir = g_storage.Dir() + L"\\_selftest_tmp";
+    std::wstring tmpDir = g_storage.Dir() + L"\\_selftest_" + std::to_wstring(GetCurrentProcessId())
+                        + L"_" + std::to_wstring(GetTickCount64());
+    if (!CreateDirectoryW(tmpDir.c_str(), nullptr)) {
+        std::printf("[FAIL] create_test_directory\n");
+        outCode = 1;
+        return;
+    }
     Storage st(tmpDir);
+    g_storage = st; // Tab operations in this process must never write the user's session.
     Settings s;
     s.adBlockEnabled = false;
     s.useYandexSearch = false;
@@ -2638,7 +3176,64 @@ static void RunSelfTestAndExit(int& outCode) {
     check(hk2[0].ctrl && hk2[0].shift && hk2[0].vk == 'K' && FormatHotkey(hk2[0]) == L"Ctrl+Shift+K", "hotkeys_roundtrip_format");
     DeleteFileW((tmpDir + L"\\hotkeys.tsv").c_str());
 
+    // Per-site zoom roundtrip
+    std::map<std::wstring, double> zm = {{L"youtube.com", 1.25}, {L"github.com", 0.9}};
+    check(st.SaveZoomMap(zm) && st.LoadZoomMap().size() == 2 && std::abs(st.LoadZoomMap()[L"youtube.com"] - 1.25) < 0.01, "storage_zoom_roundtrip");
+
+    // Portable export / import bundle roundtrip
+    std::wstring bundlePath = tmpDir + L"\\test_bundle.vtx";
+    check(st.ExportBundle(bundlePath), "storage_export_bundle");
+    DeleteFileW((tmpDir + L"\\zoom.tsv").c_str());
+    check(st.ImportBundle(bundlePath) && st.LoadZoomMap().size() == 2, "storage_export_import_bundle");
+    DeleteFileW(bundlePath.c_str());
+    DeleteFileW((tmpDir + L"\\zoom.tsv").c_str());
+
+    sd.tabs[0].title = L"ACTIVE=Topic";
+    st.SaveSession(sd);
+    auto titled = st.LoadSession();
+    check(titled.tabs.size() == 2 && titled.tabs[0].title == sd.tabs[0].title &&
+          titled.activeIndex == 1, "title_ACTIVE");
+    for (int i = 0; i < 3; ++i) {
+        auto t = std::make_unique<Tab>();
+        t->url = L"https://example.org/" + std::to_wstring(i);
+        t->incognito = i == 1;
+        g_tabs.push_back(std::move(t));
+    }
+    g_activeIdx = 2;
+    SaveSessionNow();
+    auto restored = st.LoadSession();
+    check(restored.tabs.size() == 2 && restored.tabs[1].url == g_tabs[2]->url, "omit_private");
+    check(restored.activeIndex == 1, "active_after_private");
+    g_splitMode = true;
+    g_splitIdx = 0;
+    ActivateTab(0);
+    check(g_splitMode && ActiveTab() == g_tabs[0].get() && SplitTab() == g_tabs[2].get(), "split_switch");
+    ActivateTab(2);
+    check(SplitTab() == g_tabs[0].get(), "split_switch_back");
+    CloseTab(1);
+    CloseTab(1);
+    check(!g_splitMode && g_tabs.size() == 1, "split_close_to_one");
+    g_tabs.clear();
+    std::wstring large(8388609, L'x');
+    check(st.SaveNotes(large) && st.LoadNotes() == large, "large_notes");
+    check(!st.SaveNotes(std::wstring(Storage::MaxNoteChars + 1, L'x')) &&
+          st.LoadNotes() == large, "notes_limit_preserves_previous");
+    bms[0].title = L"News ===END=== test";
+    st.SaveBookmarks(bms);
+    st.ExportBundle(bundlePath);
+    st.SaveBookmarks({});
+    bool imported = st.ImportBundle(bundlePath);
+    auto marked = st.LoadBookmarks();
+    check(imported && marked.size() == 1 && marked[0].title == bms[0].title, "bundle_marker");
+    check(st.LoadSidebar().size() == DefaultSidebarItems().size(), "default_sidebar_bundle");
+    st.SaveSidebar({});
+    st.ExportBundle(bundlePath);
+    st.SaveSidebar(DefaultSidebarItems());
+    check(st.ImportBundle(bundlePath) && st.LoadSidebar().empty(), "empty_sidebar_bundle");
+
     // Cleanup temp test files
+    for (auto file : {L"session.tsv", L"sidebar.tsv", L"zoom.tsv", L"hotkeys.tsv", L"test_bundle.vtx"})
+        DeleteFileW((tmpDir + L"\\" + file).c_str());
     DeleteFileW((tmpDir + L"\\settings.ini").c_str());
     DeleteFileW((tmpDir + L"\\bookmarks.tsv").c_str());
     DeleteFileW((tmpDir + L"\\notes.txt").c_str());
@@ -2672,10 +3267,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
 
     g_settings = g_storage.LoadSettings();
     ApplyThemeColors();
+    EnableDarkMenus();
     g_bookmarks = g_storage.LoadBookmarks();
     g_history = g_storage.LoadHistory();
     g_sidebar = g_storage.LoadSidebar();
     g_hotkeys = LoadHotkeys(g_storage.Dir());
+    g_zoomMap = g_storage.LoadZoomMap();
     g_zapret.dir = FindZapretDir(g_settings.zapretPath);
     g_zapret.found = !g_zapret.dir.empty();
     if (g_zapret.found && g_settings.zapretPath != g_zapret.dir) {
