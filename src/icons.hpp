@@ -1,9 +1,15 @@
 #pragma once
 #include <windows.h>
 #include <gdiplus.h>
+#include <winhttp.h>
 #include <cmath>
+#include <map>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include "adblock.hpp"
+#include "storage.hpp"
 
 namespace Vortex {
 
@@ -259,6 +265,126 @@ inline void DrawTabBadge(Gdiplus::Graphics& g, const RECT& tabRc, const std::wst
         sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
         g.DrawString(txt.c_str(), -1, &f, Gdiplus::RectF(bx, by, bw, bh), &sf, &white);
     }
+}
+
+// Asynchronous real favicon cache (%APPDATA%\VortexBrowser\favicons\<host>.png)
+inline std::wstring SanitizeHostFile(const std::wstring& host) {
+    std::wstring out;
+    for (wchar_t c : host) {
+        if ((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'.' || c == L'-') out.push_back(c);
+    }
+    return out;
+}
+
+inline std::wstring FaviconCacheDir(const std::wstring& dataDir) {
+    std::wstring dir = dataDir + L"\\favicons";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+inline void DrawFaviconOrBadge(Gdiplus::Graphics& g, const RECT& tabRc, const std::wstring& url,
+                               const std::wstring& dataDir, HWND notifyHwnd, bool incognito = false) {
+    if (incognito) {
+        float bx = static_cast<float>(tabRc.left + 7);
+        if ((tabRc.right - tabRc.left) <= 38) bx = static_cast<float>(tabRc.left) + ((tabRc.right - tabRc.left) - 16.0f) * 0.5f;
+        float by = static_cast<float>(tabRc.top) + ((tabRc.bottom - tabRc.top) - 16.0f) * 0.5f;
+        Gdiplus::SolidBrush dk(Gdiplus::Color(255, 63, 45, 108));
+        g.FillEllipse(&dk, bx, by, 16.0f, 16.0f);
+        Gdiplus::Pen wp(Gdiplus::Color(255, 224, 214, 255), 1.3f);
+        g.DrawEllipse(&wp, bx + 3.0f, by + 5.5f, 4.2f, 4.2f);
+        g.DrawEllipse(&wp, bx + 8.8f, by + 5.5f, 4.2f, 4.2f);
+        g.DrawLine(&wp, bx + 7.2f, by + 7.5f, bx + 8.8f, by + 7.5f);
+        return;
+    }
+
+    std::wstring low = ToLowerAsciiW(url);
+    if (low.rfind(L"http://", 0) == 0 || low.rfind(L"https://", 0) == 0) {
+        std::wstring host = SanitizeHostFile(ExtractHostW(low));
+        if (!host.empty()) {
+            std::wstring cachePath = FaviconCacheDir(dataDir) + L"\\" + host + L".png";
+            static std::mutex s_mu;
+            static std::set<std::wstring> s_requested;
+            static std::map<std::wstring, Gdiplus::Bitmap*> s_imgs;
+
+            Gdiplus::Bitmap* cached = nullptr;
+            bool shouldFetch = false;
+            {
+                std::lock_guard<std::mutex> lk(s_mu);
+                auto it = s_imgs.find(host);
+                if (it != s_imgs.end()) {
+                    cached = it->second;
+                } else if (GetFileAttributesW(cachePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    auto* bmp = Gdiplus::Bitmap::FromFile(cachePath.c_str(), FALSE);
+                    if (bmp && bmp->GetLastStatus() == Gdiplus::Ok && bmp->GetWidth() > 0) {
+                        s_imgs[host] = bmp;
+                        cached = bmp;
+                    } else {
+                        delete bmp;
+                        s_imgs[host] = nullptr;
+                    }
+                } else if (s_requested.find(host) == s_requested.end()) {
+                    s_requested.insert(host);
+                    shouldFetch = true;
+                }
+            }
+
+            if (cached) {
+                float bx = static_cast<float>(tabRc.left + 7);
+                if ((tabRc.right - tabRc.left) <= 38) bx = static_cast<float>(tabRc.left) + ((tabRc.right - tabRc.left) - 16.0f) * 0.5f;
+                float by = static_cast<float>(tabRc.top) + ((tabRc.bottom - tabRc.top) - 16.0f) * 0.5f;
+                g.DrawImage(cached, bx, by, 16.0f, 16.0f);
+                return;
+            }
+
+            if (shouldFetch) {
+                std::thread([host, cachePath, notifyHwnd]() {
+                    HINTERNET hs = WinHttpOpen(L"VortexFav/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+                    if (!hs) return;
+                    WinHttpSetTimeouts(hs, 3000, 3000, 3000, 3000);
+                    HINTERNET hc = WinHttpConnect(hs, L"www.google.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+                    if (hc) {
+                        std::wstring path = L"/s2/favicons?domain=" + host + L"&sz=32";
+                        HINTERNET hr = WinHttpOpenRequest(hc, L"GET", path.c_str(), nullptr,
+                                                          WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+                        if (hr) {
+                            if (WinHttpSendRequest(hr, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                                WinHttpReceiveResponse(hr, nullptr)) {
+                                DWORD st = 0, sz = sizeof(st);
+                                WinHttpQueryHeaders(hr, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                                    WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz, WINHTTP_NO_HEADER_INDEX);
+                                if (st == 200) {
+                                    std::string data;
+                                    DWORD avail = 0;
+                                    while (WinHttpQueryDataAvailable(hr, &avail) && avail > 0 && data.size() < 65536) {
+                                        std::string chunk(avail, '\0');
+                                        DWORD rd = 0;
+                                        if (WinHttpReadData(hr, &chunk[0], avail, &rd) && rd > 0) {
+                                            chunk.resize(rd);
+                                            data += chunk;
+                                        } else break;
+                                    }
+                                    if (data.size() > 64) {
+                                        HANDLE hf = CreateFileW(cachePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                        if (hf != INVALID_HANDLE_VALUE) {
+                                            DWORD wr = 0;
+                                            WriteFile(hf, data.data(), static_cast<DWORD>(data.size()), &wr, nullptr);
+                                            CloseHandle(hf);
+                                            if (notifyHwnd && IsWindow(notifyHwnd)) PostMessageW(notifyHwnd, WM_APP + 55, 0, 0);
+                                        }
+                                    }
+                                }
+                            }
+                            WinHttpCloseHandle(hr);
+                        }
+                        WinHttpCloseHandle(hc);
+                    }
+                    WinHttpCloseHandle(hs);
+                }).detach();
+            }
+        }
+    }
+    DrawTabBadge(g, tabRc, url);
 }
 
 } // namespace Vortex
