@@ -359,6 +359,7 @@ h1 { font-size: 22px; font-weight: 600; letter-spacing: -0.3px; margin-bottom: 4
       << L"<a href='vortex://sidebar'>Панель сайтов <span class='chev'>›</span></a>"
       << L"<a href='vortex://hotkeys'>Бинды клавиш <span class='chev'>›</span></a>"
       << L"<a href='vortex://zapret'>Zapret 2.0 <span class='chev'>›</span></a>"
+      << L"<a href='vortex://downloads'>Загрузки <span class='chev'>›</span></a>"
       << L"</aside>"
 
       << L"<main class='main'>"
@@ -436,10 +437,19 @@ h1 { font-size: 22px; font-weight: 600; letter-spacing: -0.3px; margin-bottom: 4
       << L"<div class='row'><div><div class='row-title'>Восстанавливать вкладки при запуске</div><div class='row-desc'>Открытые вкладки сохраняются и грузятся лениво</div></div>"
       << sw(std::wstring(L"vortex://set?restore=") + (s.restoreSession ? L"0" : L"1"), s.restoreSession) << L"</div></div>"
 
-      << L"<div class='sec'>Инструменты</div><div class='group'>"
+      << L"<div class='sec'>Инструменты и резервная копия</div><div class='group'>"
       << L"<a class='link-row' href='vortex://sidebar'><div><div class='row-title'>Левая панель сайтов</div><div class='row-desc'>Добавить, удалить или переставить быстрые ссылки слева</div></div><span class='btn-ghost'>Изменить</span></a>"
       << L"<a class='link-row' href='vortex://hotkeys'><div><div class='row-title'>Бинды (горячие клавиши)</div><div class='row-desc'>Назначить свои сочетания клавиш в отдельном окне</div></div><span class='btn-ghost'>Открыть</span></a>"
+      << L"<a class='link-row' href='vortex://downloads'><div><div class='row-title'>Менеджер загрузок</div><div class='row-desc'>История скачиваний, прогресс и быстрый доступ к папке</div></div><span class='btn-ghost'>Открыть</span></a>"
       << L"<a class='link-row' href='vortex://zapret'><div><div class='row-title'>Zapret 2.0.0 (YouTube + Discord)</div><div class='row-desc'>Последний пресет: " << HtmlEscape(s.zapretPreset.empty() ? L"не выбран" : s.zapretPreset) << L"</div></div><span class='btn-ghost'>Открыть</span></a>"
+      << L"<div class='row'><div><div class='row-title'>Перенос настроек (экспорт / импорт)</div><div class='row-desc'>Сохраняет тему, панель сайтов, закладки, бинды и масштаб в один файл</div></div><div class='chips'>"
+      << L"<a class='chip' href='vortex://export'>Экспорт…</a>"
+      << L"<a class='chip' href='vortex://import'>Импорт…</a>"
+      << L"</div></div>"
+      << L"<div class='row'><div><div class='row-title'>Обновления и о программе</div><div class='row-desc'>Vortex Browser v1.6.0 · Открытый исходный код на GitHub</div></div><div class='chips'>"
+      << L"<a class='chip on' href='vortex://checkupdate'>Проверить обновления</a>"
+      << L"<a class='chip' href='https://github.com/Maksimmmm2013482/vortex-browser' target='_blank'>GitHub</a>"
+      << L"</div></div>"
       << L"</div></main></div></body></html>";
     return o.str();
 }
@@ -459,8 +469,11 @@ inline std::wstring BuildZapretPageHtml(const ZapretStatus& z, const std::vector
       << L"<span class='badge'>" << (z.ytMs >= 0 ? (L"YT " + std::to_wstring(z.ytMs) + L" мс") : L"YT —")
       << L" · " << (z.dsMs >= 0 ? (L"DS " + std::to_wstring(z.dsMs) + L" мс") : L"DS —") << L"</span></div>"
       << L"<div class='list-card'><div><b>Папка Zapret</b><div class='url'>"
-      << HtmlEscape(z.found ? z.dir : L"Не найдена") << L"</div></div>"
-      << L"<span class='badge'>" << presets.size() << L" пресетов</span></div>"
+      << HtmlEscape(z.found ? z.dir : L"Не найдена — укажите папку вручную или скачайте Zapret 2.0") << L"</div></div>"
+      << L"<div style='display:flex;gap:8px;align-items:center'>"
+      << L"<a class='btn-ghost' href='vortex://zapret?action=pickdir'>Указать папку…</a>"
+      << (!z.found ? L"<a class='btn-ghost' href='https://github.com/Flowseal/zapret-discord-youtube/releases' target='_blank'>Скачать</a>" : L"")
+      << L"<span class='badge'>" << presets.size() << L" пресетов</span></div></div>"
       << L"<div style='margin:18px 0 10px;color:var(--muted);font-size:12px;letter-spacing:1px;text-transform:uppercase'>Выберите любой пресет, чтобы запустить его вручную</div>";
     for (const auto& p : presets) {
         bool act = (p == z.activePreset && (z.running || z.checking));
@@ -516,6 +529,33 @@ inline std::wstring BuildSidebarPageHtml(const std::vector<SidebarItem>& items, 
       << L"if(!/^https?:\\/\\//i.test(ur)&&!ur.startsWith('vortex://'))ur='https://'+ur;"
       << L"location.href='vortex://sbadd?label='+encodeURIComponent(lb)+'&title='+encodeURIComponent(tt)+'&url='+encodeURIComponent(ur);"
       << L"return false;}</script></div></body></html>";
+    return o.str();
+}
+
+inline std::wstring BuildDownloadsPageHtml(const std::vector<DownloadItem>& items, const Settings* s = nullptr) {
+    std::wostringstream o;
+    o << L"<!doctype html><html lang='ru'><head><meta charset='utf-8'><title>Загрузки</title><style>"
+      << BasePageCss(s) << L"</style></head><body><div class='wrap'>"
+      << L"<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:20px'>"
+      << L"<h1 style='font-size:24px'>Загрузки</h1>"
+      << L"<span class='badge'>Файлов: " << items.size() << L"</span></div>";
+    if (items.empty()) {
+        o << L"<div class='list-card'>Пока ничего не скачивалось в этой сессии.</div>";
+    } else {
+        for (size_t i = items.size(); i > 0; --i) {
+            const auto& d = items[i - 1];
+            double recMb = static_cast<double>(d.received) / (1024.0 * 1024.0);
+            double totMb = static_cast<double>(d.total) / (1024.0 * 1024.0);
+            wchar_t szBuf[64] = {};
+            if (d.total > 0) swprintf_s(szBuf, L"%.1f / %.1f МБ", recMb, totMb);
+            else swprintf_s(szBuf, L"%.1f МБ", recMb);
+            std::wstring stLbl = (d.state == 2) ? L"Готово" : (d.state == 1 ? L"Прервано" : L"Качается…");
+            o << L"<div class='list-card'><div><b>" << HtmlEscape(d.fileName)
+              << L"</b><div class='url'>" << szBuf << L" · " << stLbl << L" · " << HtmlEscape(d.timeStr) << L"</div></div>"
+              << L"<a class='btn-ghost' href='vortex://dlopen?i=" << (i - 1) << L"'>Открыть папку</a></div>";
+        }
+    }
+    o << L"</div></body></html>";
     return o.str();
 }
 
