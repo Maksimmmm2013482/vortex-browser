@@ -1,5 +1,6 @@
 @echo off
 setlocal
+cd /d "%~dp0"
 set PATH=C:\msys64\mingw64\bin;%PATH%
 if not exist bin mkdir bin
 windres.exe src\resources.rc -O coff -o bin\resources.o
