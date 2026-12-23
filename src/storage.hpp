@@ -5,6 +5,7 @@
 #include <chrono>
 #include <ctime>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -31,6 +32,17 @@ struct SidebarItem {
     std::wstring label; // 1-2 chars shown on left bar
     std::wstring title;
     std::wstring url;
+};
+
+struct DownloadItem {
+    int id = 0;
+    std::wstring fileName;
+    std::wstring filePath;
+    std::wstring url;
+    long long received = 0;
+    long long total = 0;
+    int state = 0; // 0=downloading, 1=interrupted, 2=completed
+    std::wstring timeStr;
 };
 
 inline std::vector<SidebarItem> DefaultSidebarItems() {
@@ -128,11 +140,11 @@ inline bool WriteUtf8File(const std::wstring& path, const std::wstring& content)
     return ok && written == utf8.size();
 }
 
-inline std::wstring ReadUtf8File(const std::wstring& path) {
+inline std::wstring ReadUtf8File(const std::wstring& path, LONGLONG maxBytes = 8 * 1024 * 1024) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return L"";
     LARGE_INTEGER sz{};
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 8 * 1024 * 1024) {
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > maxBytes) {
         CloseHandle(h);
         return L"";
     }
@@ -314,19 +326,21 @@ public:
         return WriteUtf8File(m_dir + L"\\history.tsv", oss.str());
     }
 
+    static constexpr size_t MaxNoteChars = 16 * 1024 * 1024;
     std::wstring LoadNotes() const {
-        return ReadUtf8File(m_dir + L"\\notes.txt");
+        // A UTF-16 code unit needs at most three bytes in UTF-8.
+        return ReadUtf8File(m_dir + L"\\notes.txt", 3 * MaxNoteChars);
     }
 
     bool SaveNotes(const std::wstring& notes) const {
-        return WriteUtf8File(m_dir + L"\\notes.txt", notes);
+        return notes.size() <= MaxNoteChars && WriteUtf8File(m_dir + L"\\notes.txt", notes);
     }
 
     SessionData LoadSession() const {
         SessionData sd;
         std::wstring text = ReadUtf8File(m_dir + L"\\session.tsv");
         for (const auto& line : SplitLinesW(text)) {
-            if (line.rfind(L"ACTIVE=", 0) == 0) {
+            if (line.rfind(L"ACTIVE=", 0) == 0 && line.find(L'\t') == std::wstring::npos) {
                 sd.activeIndex = _wtoi(line.substr(7).c_str());
                 continue;
             }
@@ -371,7 +385,7 @@ public:
         return items;
     }
 
-    bool SaveSidebar(const std::vector<SidebarItem>& items) const {
+    static std::wstring SerializeSidebar(const std::vector<SidebarItem>& items) {
         std::wostringstream oss;
         for (const auto& it : items) {
             if (it.url.empty()) continue;
@@ -379,7 +393,82 @@ public:
                 << SanitizeField(it.title) << L'\t'
                 << SanitizeField(it.url) << L"\r\n";
         }
-        return WriteUtf8File(m_dir + L"\\sidebar.tsv", oss.str());
+        return oss.str();
+    }
+
+    bool SaveSidebar(const std::vector<SidebarItem>& items) const {
+        return WriteUtf8File(m_dir + L"\\sidebar.tsv", SerializeSidebar(items));
+    }
+
+    std::map<std::wstring, double> LoadZoomMap() const {
+        std::map<std::wstring, double> m;
+        std::wstring text = ReadUtf8File(m_dir + L"\\zoom.tsv");
+        for (const auto& line : SplitLinesW(text)) {
+            size_t t = line.find(L'\t');
+            if (t == std::wstring::npos) continue;
+            std::wstring host = line.substr(0, t);
+            double z = _wtof(line.substr(t + 1).c_str());
+            if (!host.empty() && z >= 0.25 && z <= 3.0) m[host] = z;
+        }
+        return m;
+    }
+
+    bool SaveZoomMap(const std::map<std::wstring, double>& m) const {
+        std::wostringstream oss;
+        for (const auto& kv : m) {
+            oss << SanitizeField(kv.first) << L'\t' << kv.second << L"\r\n";
+        }
+        return WriteUtf8File(m_dir + L"\\zoom.tsv", oss.str());
+    }
+
+    // Portable single-file config export/import (no history/cookies/secrets)
+    bool ExportBundle(const std::wstring& outPath) const {
+        std::wostringstream oss;
+        oss << L"VORTEX_BUNDLE_V1\r\n";
+        const wchar_t* files[] = {L"settings.ini", L"sidebar.tsv", L"bookmarks.tsv", L"hotkeys.tsv", L"zoom.tsv"};
+        for (const wchar_t* fn : files) {
+            oss << L"===FILE:" << fn << L"===\r\n";
+            oss << (std::wstring(fn) == L"sidebar.tsv" ? SerializeSidebar(LoadSidebar())
+                                                       : ReadUtf8File(m_dir + L"\\" + fn)) << L"\r\n";
+            oss << L"===END===\r\n";
+        }
+        return WriteUtf8File(outPath, oss.str());
+    }
+
+    bool ImportBundle(const std::wstring& inPath) const {
+        std::wstring text = ReadUtf8File(inPath, 41 * 1024 * 1024);
+        if (text.rfind(L"VORTEX_BUNDLE_V1", 0) != 0) return false;
+        size_t pos = 0;
+        int restored = 0;
+        while ((pos = text.find(L"===FILE:", pos)) != std::wstring::npos) {
+            size_t nameStart = pos + 8;
+            size_t hdrEnd = text.find(L"===", nameStart);
+            if (hdrEnd == std::wstring::npos) break;
+            std::wstring fn = text.substr(nameStart, hdrEnd - nameStart);
+            size_t dataStart = text.find(L'\n', hdrEnd);
+            if (dataStart == std::wstring::npos) break;
+            ++dataStart;
+            // Only a complete delimiter line ends a section. Preserve embedded text in TSV fields.
+            size_t endMark = dataStart;
+            while (endMark < text.size()) {
+                size_t nl = text.find(L'\n', endMark);
+                size_t stop = nl == std::wstring::npos ? text.size() : nl;
+                if (stop > endMark && text[stop - 1] == L'\r') --stop;
+                if (text.compare(endMark, stop - endMark, L"===END===") == 0) break;
+                if (nl == std::wstring::npos) return false;
+                endMark = nl + 1;
+            }
+            if (endMark >= text.size()) return false;
+            std::wstring data = text.substr(dataStart, endMark - dataStart);
+            if (!data.empty() && data.back() == L'\n') data.pop_back();
+            if (!data.empty() && data.back() == L'\r') data.pop_back();
+            if (fn == L"settings.ini" || fn == L"sidebar.tsv" || fn == L"bookmarks.tsv" ||
+                fn == L"hotkeys.tsv" || fn == L"zoom.tsv") {
+                if (WriteUtf8File(m_dir + L"\\" + fn, data)) ++restored;
+            }
+            pos = endMark + 9;
+        }
+        return restored > 0;
     }
 
 private:
